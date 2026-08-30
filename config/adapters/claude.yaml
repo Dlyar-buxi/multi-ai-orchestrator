@@ -3,6 +3,18 @@ group: private
 url: https://claude.ai/new
 url_match: ["claude.ai"]
 login_hints: ["/login", "/signin"]
+# ChatGPT P1 建议：Claude tiptap 等 React 初始化后再写入
+# —— 等 contenteditable=true 元素出现且 innerText !== undefined（React 把 DOM 挂载且注入状态）
+ready_function: |
+  () => {
+    const e = document.querySelector('div[contenteditable="true"]');
+    if (!e) return false;
+    if (e.innerText === undefined) return false;
+    // 还需 send 按钮渲染好，否则 tiptap 初始化不完全时 Enter 被吃掉（假发送）
+    const b = document.querySelector("button[aria-label='Send message']") ||
+              document.querySelector("button[aria-label='发送消息']");
+    return !!b;
+  }
 input_selectors:
   - "div[contenteditable='true'][data-testid='chat-input']"   # 实测: tiptap 编辑器
   - "div[contenteditable='true'].ProseMirror"
@@ -12,8 +24,15 @@ send_selectors:
   - "button[aria-label='发送消息']"
 send_key: Enter
 assistant_selectors:
-  - "div[data-is-streaming='false']"   # 实测: 回复完成后 true→false，天然契合稳定性判定
-  - ".font-claude-message"             # 旧版结构兜底
+  # 2026-08-31 实测（历史会话页 dump，命中数与抽取文本对照）：
+  #   Prose                        -> 1 / "收到"                                   ← 纯正文，首选
+  #   transcript-row:not(human)    -> 1 / "Claude responded: 收到  收到 "  ← 混 sr-only 前缀+重复+图标私有字符
+  # Prose 只存在于 assistant 行（human 行子树是 UserMessage/user-message/MessageActions），
+  # 天然排除 human 行与 screen-reader 标签，不必再靠 :not 排除。
+  - "div[data-cds='Prose']"
+  - "div[data-testid='transcript-row'][data-perf-row='assistant']"      # 整行兜底（含 "Claude responded:" 前缀）
+  - "div[data-testid='transcript-row']:not([data-perf-row='human'])"
+  - ".font-claude-message"                                              # 旧版结构兜底
 streaming_hints:
-  - "div[data-is-streaming='true']"    # 流式生成中
+  - "div[data-perf-row-streaming='true']"   # 流式生成中（perf 埋点属性）
   - "button[aria-label='Stop response']"

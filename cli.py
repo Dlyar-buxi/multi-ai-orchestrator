@@ -156,7 +156,13 @@ async def cmd_ask(args):
     orch = build_orchestrator(settings)
     await orch.pool.start()
     try:
-        r = await orch.ask_one(args.name, args.prompt)
+        prompt = args.prompt
+        if getattr(args, "prompt_file", None):
+            with open(args.prompt_file, encoding="utf-8") as f:
+                prompt = f.read()
+        if not prompt or not prompt.strip():
+            raise SystemExit("ask 需要 prompt 或 --prompt-file")
+        r = await orch.ask_one(args.name, prompt)
         show_replies({args.name: r})
     finally:
         await orch.pool.stop()
@@ -340,7 +346,13 @@ async def cmd_probe(args):
                 r["error"] = f"{type(e).__name__}: {str(e)[:70]}"
         return r
 
-    results = await asyncio.gather(*(probe_one(n) for n in names))
+    # ChatGPT P3 建议：同 group 共享同一个 BrowserContext，Web AI 产品强依赖 active tab / focus / websocket，
+    # gather 并行操作多个 tab 会抢焦点导致输入框失效（实测 deepseek/chatglm 单发都正常，但 gather 8 并行就误报）。
+    # 因此改为：按 group → 站点名排序后**串行 for-await**；不同 group 也串行（减少 CPU 峰值）。
+    sorted_names = sorted(names, key=lambda n: (reg.get(n).group, n))
+    results = []
+    for n in sorted_names:
+        results.append(await probe_one(n))
 
     t = Table(title="站点校准诊断")
     t.add_column("站点")
@@ -419,7 +431,8 @@ def main():
 
     s = sub.add_parser("ask", help="单发一个站点")
     s.add_argument("name")
-    s.add_argument("prompt")
+    s.add_argument("prompt", nargs="?", default="")
+    s.add_argument("--prompt-file", help="从文件读 prompt（UTF-8），绕过 PowerShell 中文编码问题；与 prompt 二选一")
     s.set_defaults(fn=cmd_ask)
 
     s = sub.add_parser("broadcast", help="广播给多个站点")
@@ -449,9 +462,42 @@ def main():
 
     args = p.parse_args()
     if inspect.iscoroutinefunction(args.fn):
-        asyncio.run(args.fn(args))
+        box = _start_watchdog()
+
+        async def _amain():
+            hb = asyncio.create_task(_heartbeat(box))
+            try:
+                await args.fn(args)
+            finally:
+                hb.cancel()
+
+        asyncio.run(_amain())
     else:
         args.fn(args)
+
+
+def _start_watchdog(timeout_s: int = 180):
+    """ChatGPT 第二轮建议·Supervisor 雏形：事件循环心跳 + 看门狗线程。
+    心跳协程在事件循环里每 10s 打点；看门狗线程发现超过 timeout_s 没心跳
+    （= 事件循环卡死，HealthMonitor 也已无人驾驶）→ os._exit(1) 让外层监督者拉起。"""
+    import threading
+    box = {"t": time.time()}
+
+    def watchdog():
+        while True:
+            time.sleep(timeout_s / 3)
+            if time.time() - box["t"] > timeout_s:
+                print(f"[watchdog] 事件循环心跳丢失 > {timeout_s}s，强制退出让监督者拉起", flush=True)
+                os._exit(1)
+
+    threading.Thread(target=watchdog, daemon=True, name="cli-watchdog").start()
+    return box
+
+
+async def _heartbeat(box: dict):
+    while True:
+        box["t"] = time.time()
+        await asyncio.sleep(10)
 
 
 if __name__ == "__main__":

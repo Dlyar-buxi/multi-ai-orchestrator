@@ -4,6 +4,24 @@ url: https://chat.deepseek.com/
 url_match: ["chat.deepseek.com"]
 login_hints: ["sign_in"]
 mode_text: "DeepThink"               # aria-pressed 开关，已激活自动跳过
+# ChatGPT 第二轮建议：prompt 关键词分类动态开 DeepThink（命中=ON+900s，未命中=OFF+300s）
+mode_keywords:
+  - "深度研究"
+  - "长推理"
+  - "论文"
+  - "架构设计"
+  - "算法分析"
+  - "源码分析"
+  - "系统设计"
+  - "推理"
+  - "证明"
+  - "设计一个"
+  - "实现一个"
+  - "分析报告"
+  - "评审"
+  - "优化"
+deepthink_timeout: 900
+normal_timeout: 300
 input_selectors:
   - "textarea#chat-input"
   - "textarea"

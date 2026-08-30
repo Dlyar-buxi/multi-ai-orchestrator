@@ -1,19 +1,15 @@
-# 全局配置 —— 多模型网页版自动协同框架
+# 全局配置 —— 多模型网页版自动协同框架（只用 Firefox，见用户明确约束）
 browser:
-  # Firefox 特制内核由 Playwright 启动，两个独立实例（任务栏各一个窗口）
-  # private = 隐私版实例（隔离环境）→ ChatGPT / Claude
-  # normal  = 正常版实例            → 其余站点
   engine: firefox
   headless: false
   groups:
     private:
-      profile: ./ff_profile_private
-      proxy: socks5://127.0.0.1:1080   # 隐私版实例走本地代理（ChatGPT/Claude 需要代理访问）
-      # UA 伪装成 FirefoxFQ 内核(Firefox ESR 140)，使导入的 cf_clearance 通行证 UA 校验一致
+      profile: ./ff_profile_private_v2   # 全新干净 profile（旧 v1 被反复强杀+Edge污染导致 launch 后立即崩）
+      proxy: socks5://127.0.0.1:1080
       user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
     normal:
       profile: ./ff_profile_normal
-      proxy: null                       # 正常版直连（国内站点）
+      proxy: null
   nav_timeout: 45          # 页面加载超时（秒）
   reply_timeout: 300       # 等待模型回复总超时（秒）
   stability_ms: 2500       # 回复文本连续无变化视为生成完毕

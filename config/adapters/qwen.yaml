@@ -1,15 +1,17 @@
 name: qwen
 group: normal
-url: https://chat.qwen.ai/
-url_match: ["chat.qwen.ai", "tongyi.com"]
-mode_text: "Thinking"                # 聚焦输入框后渲染；找不到自动跳过
+url: https://www.qianwen.com/
+url_match: ["qianwen.com", "tongyi.com"]
+mode_trigger: "快速"                 # 触发器显示当前模式名（默认=快速）。两段式下拉。
+mode_text: "思考研究"                # 下拉选项：思考研究 深度搜索、深度研究（子串命中）
 input_selectors:
-  - "textarea.message-input-textarea"  # 实测命中
-  - ".message-input-textarea"
+  - 'div[data-testid="chat-input-content-measure"] div[role="textbox"]'   # 实测 contenteditable div，稳定祖先限定
+  - 'div[role="textbox"][contenteditable="true"]'
 send_selectors:
-  - "button[type='submit']"
-send_key: Enter
+  - 'button[class*="send"]'
+  - 'button[type="submit"]'
+send_key: Enter                       # 实测 Enter = 发送（已发 hi 收到回复验证）
 assistant_selectors:
-  - "[class*='markdown']"
-  - "[class*='answer-content']"
+  - '[class*="message-select-wrapper-answer"]'   # 实测：800x74 text=收到 稳定前缀
+  - '[class*="text-assistant-text"]'             # 最内层文字块兜底
 streaming_hints: []

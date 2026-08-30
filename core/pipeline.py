@@ -253,11 +253,15 @@ class PipelineEngine:
             g = self.registry.get(n).group
             buckets.setdefault(g, []).append(n)
 
+        # ChatGPT 第二轮建议：组级并发限流 Semaphore(2)，防 CPU/IO/Websocket 峰值
+        sem = asyncio.Semaphore(2)
+
         async def bucket_worker(group_name: str, group_names: list[str]):
-            out = {}
-            for n in group_names:
-                out[n] = await worker(n)
-            return group_name, out
+            async with sem:
+                out = {}
+                for n in group_names:
+                    out[n] = await worker(n)
+                return group_name, out
 
         results = await asyncio.gather(*(bucket_worker(g, ns) for g, ns in buckets.items()))
         merged = {}

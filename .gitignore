@@ -2,6 +2,7 @@
 
 # 浏览器 profile 含登录 cookie/sessionKey，严禁上传
 ff_profile_private/
+ff_profile_private_v*/
 ff_profile_normal/
 ff_profile_private_test/
 browser_profile/
@@ -12,6 +13,12 @@ claude_cookies.json
 *cookies*.json
 *cookies*.sqlite
 *.session
+
+# cookie 注入脚本（源码里含 payload 明文，严禁上传）
+import_cookies_batch.py
+import_claude_cookies.py
+_probe_*.py
+_tmp_*.py
 
 # GitHub PAT（新建仓库能力用）
 github_token.txt
@@ -38,5 +45,6 @@ outputs/
 __pycache__/
 *.pyc
 .trae/
+.workbuddy/
 *.sqlite
 *.db

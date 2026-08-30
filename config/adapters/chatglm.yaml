@@ -1,6 +1,8 @@
 name: chatglm
 group: normal
-url: https://chatglm.cn/
+# 用户明确指示（2026-08-31）：main/alltoolsdetail 网址总是弹 Access Verification 滑块验证 → 废弃不用。
+# 换回主入口 /main（之前不用验证就能打开的打开方式）；url_match 保持宽匹配方便跟随站内跳转。
+url: https://chatglm.cn/main
 url_match: ["chatglm.cn"]
 input_selectors:
   - "textarea.scroll-display-none"     # 实测命中

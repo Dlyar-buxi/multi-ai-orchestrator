@@ -1,25 +1,47 @@
-"""浏览器连接池 —— Firefox 双实例版
-Playwright 无法附加到已打开的普通 Firefox（CDP 仅支持 Chromium 系），
-因此由框架启动两个 Playwright 特制 Firefox 实例（任务栏各一个窗口）：
-  private 实例 → ChatGPT / Claude（独立 profile，登录态持久）
-  normal  实例 → 其余站点（独立 profile，登录态持久）
-每个站点按 adapter.group 路由到对应实例；已存在的标签页优先复用。
-
-会话复用: 每个站点记住最近会话页 URL（state/session_urls.json）。
-下一轮 ask 直接回到同一会话继续发消息——站点原生记住全部上下文，
-无需每轮重开新会话。达到 uses 上限自动无缝开新会话（防 DOM 膨胀卡死）。
+"""BrowserPool —— 按 ChatGPT P0/P1/P2 建议重构版
+核心改进：
+  1. profile_mgr 启动前三检（active → backup → 新建），防 SQLite 库损坏（P0）
+  2. 记录 group PID + psutil 进程级健康（P0）
+  3. revive_group 四步状态机（reload_page → restart_context → profile_rollback → force_clean）（P0）
+  4. 窗口尺寸默认 1280×720 稳定优先，结合 devicePixelRatio 保守缩放（P2）
+  5. start() 之后自动挂 HealthMonitor 后台 30s 心跳探针（P0）
+  6. ensure_page 跳转后调用 detect_cloudflare，命中自动暂停等你手动（P1）
+  7. 正常 stop() 自动 snapshot() 备份（异常不覆盖 backup.zip，ChatGPT P0 明确要求）
 """
+from __future__ import annotations
+
 import asyncio
 import json
 import os
+import time
+from pathlib import Path
 
 from playwright.async_api import async_playwright, BrowserContext, Page
 
 from agents.registry import Adapter
+from .profile_mgr import ProfileManager, default_manager
+from .guard import HealthMonitor, detect_cloudflare, CloudflareChallenge
 
-STATE_PATH = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "state", "session_urls.json"
-)
+STATE_PATH = str((Path(__file__).resolve().parent.parent / "state" / "session_urls.json"))
+
+CF_COOLDOWN_SEC = 900  # ChatGPT 建议：CF 挑战出现后整组下线 15 分钟，避免反复撞 CF 评分
+
+
+class GroupBlocked(RuntimeError):
+    """组处于 CF 冷却期等不可用状态。driver 收到后不做无谓重试，直接上抛。"""
+
+
+def _proxy_reachable(server: str, timeout: float = 3.0) -> bool:
+    """socks5://127.0.0.1:1080 → TCP 探测端口是否可连"""
+    import socket
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(server)
+        host, port = u.hostname or "127.0.0.1", u.port or 1080
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
 
 
 class BrowserPool:
@@ -27,23 +49,52 @@ class BrowserPool:
         b = settings["browser"]
         self.engine = b.get("engine", "firefox")
         self.headless = b.get("headless", False)
-        self.nav_timeout = (b.get("nav_timeout", 45)) * 1000
+        self.nav_timeout = int(b.get("nav_timeout", 45)) * 1000
         self.session_reuse = b.get("session_reuse", True)
-        self.session_reuse_limit = b.get("session_reuse_limit", 20)
-        # groups: {"private": {"profile": <dir>, "proxy": <url|null>}, ...}
-        self.groups: dict[str, dict] = {
-            name: {"profile": os.path.abspath(cfg["profile"]),
-                   "proxy": cfg.get("proxy"),
-                   "user_agent": cfg.get("user_agent")}
-            for name, cfg in b.get(
-                "groups", {"normal": {"profile": "./ff_profile", "proxy": None}}
-            ).items()
-        }
+        self.session_reuse_limit = int(b.get("session_reuse_limit", 20))
+
+        # groups 原始配置（profile 相对路径可能是用户老配置写的 ./ff_profile_private_v2 等）
+        raw_groups: dict = b.get("groups", {"normal": {"profile": "./ff_profile_normal", "proxy": None}})
+
+        # profile 生命周期：优先用 profiles/<group>/active（三目录结构），
+        # 但若 raw_groups.profile 指向的目录已经有可用 profile（含旧 profile 且通过完整性检查）
+        # 则**沿用旧目录**，避免 cookie 重新注入；否则切到新三目录。
+        self.profiles = default_manager()
+        self.groups: dict[str, dict] = {}
+        for name, cfg in raw_groups.items():
+            raw_profile = cfg.get("profile")
+            resolved_profile: str | None = None
+            if raw_profile:
+                ap = Path(raw_profile)
+                if not ap.is_absolute():
+                    ap = Path(__file__).resolve().parent.parent / ap
+                if ap.exists() and self.profiles.integrity_ok(str(ap)):
+                    resolved_profile = str(ap)
+            if resolved_profile is None:
+                resolved_profile, action = self.profiles.ensure(name)
+                print(f"[pool] group={name} profile={resolved_profile} ({action})")
+            self.groups[name] = {
+                "profile": resolved_profile,
+                "proxy": cfg.get("proxy"),
+                "user_agent": cfg.get("user_agent"),
+                "engine": cfg.get("engine") or b.get("engine", "firefox"),
+                "executable_path": cfg.get("executable_path"),
+            }
+
         self._pw = None
         self.contexts: dict[str, BrowserContext] = {}
+        # group → 浏览器主进程 PID（psutil 探活用）
+        self.group_pids: dict[str, int | None] = {}
+        # group → driver 最近活动时间（HealthMonitor 活动期禁 revive，防误杀在途请求）
+        self._last_activity: dict[str, float] = {}
+        # ChatGPT 建议：CF 挑战后整组冷却（GROUP_CF_BLOCKED），不再无限等待撞评分
+        self._cf_blocked_until: dict[str, float] = {}
         self._sessions = self._load_state()
+        self._monitor = HealthMonitor(self, interval_sec=30)
+        # stop 时是否允许覆盖 backup（异常 revive 路径 → False）
+        self._clean_stop = True
 
-    # ---------- 会话记忆 ----------
+    # ---------- 会话记忆（保持兼容） ----------
     def _load_state(self) -> dict:
         try:
             with open(STATE_PATH, encoding="utf-8") as f:
@@ -57,7 +108,6 @@ class BrowserPool:
             json.dump(self._sessions, f, ensure_ascii=False, indent=2)
 
     def remembered_session(self, adapter: Adapter) -> str | None:
-        """该站点记忆的会话 URL；超过复用上限则返回 None 并清除（下轮开新会话）"""
         if not self.session_reuse:
             return None
         rec = self._sessions.get(adapter.name)
@@ -70,9 +120,8 @@ class BrowserPool:
         return rec["url"]
 
     def remember_session(self, adapter: Adapter, url: str):
-        """成功回复后更新会话 URL（driver 在每轮成功后调用）"""
-        if not self.session_reuse or "/chat" not in url and "/c/" not in url:
-            return  # 只记会话页，不记首页/设置页
+        if not self.session_reuse or ("/chat" not in url and "/c/" not in url and "/a/chat" not in url):
+            return
         rec = self._sessions.get(adapter.name, {})
         rec["url"] = url
         rec["uses"] = rec.get("uses", 0) + 1
@@ -80,77 +129,410 @@ class BrowserPool:
         self._save_state()
 
     def forget_sessions(self):
-        """清空全部会话记忆（所有站点下轮开新会话）"""
         self._sessions = {}
         self._save_state()
 
+    # ---------- 视口尺寸（P2：1280×720 稳定优先 + DPR 保守缩） ----------
+    def _viewport(self, w: int, h: int, dpr: float = 1.0) -> dict:
+        # 以 CSS 像素为准：若 DPR>1 把尺寸再乘个安全系数
+        safe_dpr = 1.0 if not dpr or dpr <= 1.0 else (1.0 / float(dpr))
+        bw = int(1280 * safe_dpr) if dpr and dpr > 1 else 1280
+        bh = int(720 * safe_dpr) if dpr and dpr > 1 else 720
+        vw = max(960, min(bw, int(w) if w else bw))
+        vh = max(600, min(bh, int(h) if h else bh))
+        return {"width": vw, "height": vh}
+
     # ---------- 生命周期 ----------
+    def _wait_profile_unlocked(self, profile_path: str, timeout: float = 20.0):
+        """taskkill /F 后 Firefox 子进程可能几秒才释放 profile 锁；
+        直接重启会命中 delayedStartupPromise/window null（主窗口起不来）。
+        这里用 psutil 等所有引用本 profile 的 firefox 进程退出 + 删锁文件。"""
+        norm = os.path.normpath(profile_path).lower()
+        try:
+            import psutil  # type: ignore
+        except Exception:
+            psutil = None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            busy = False
+            if psutil:
+                try:
+                    for p in psutil.process_iter(["name", "cmdline"]):
+                        info = p.info or {}
+                        if "firefox" not in str(info.get("name", "")).lower():
+                            continue
+                        try:
+                            cmd = " ".join(info.get("cmdline") or []).lower().replace("/", "\\")
+                        except Exception:
+                            cmd = ""
+                        if norm and norm in cmd:
+                            busy = True
+                            break
+                except Exception:
+                    pass
+            if not busy:
+                break
+            time.sleep(1.0)
+        # 删锁
+        for lockn in (".parent.lock", "lock"):
+            try:
+                f = Path(profile_path) / lockn
+                if f.exists():
+                    f.unlink()
+            except Exception:
+                pass
+
+    async def _launch_group(self, name: str):
+        g = self.groups[name]
+        profile_path = g["profile"]
+        os.makedirs(profile_path, exist_ok=True)
+
+        # ChatGPT 建议：socks5 断开时【不要 fallback 直连】（IP 变化会触发 CF 重挑战+登录异常），
+        # 而是 pause 组并每 60s 探测代理，恢复后再启动（最长等 30 分钟）。
+        if g["proxy"] and not _proxy_reachable(g["proxy"]):
+            deadline = time.time() + 1800
+            print(f"[pool] group={name} 代理 {g['proxy']} 不可达，每 60s 探测等待恢复…")
+            while time.time() < deadline and not _proxy_reachable(g["proxy"]):
+                await asyncio.sleep(60)
+            if not _proxy_reachable(g["proxy"]):
+                raise RuntimeError(f"代理 {g['proxy']} 30 分钟未恢复，放弃启动组 {name}")
+            print(f"[pool] group={name} 代理已恢复，继续启动")
+
+        # 等旧进程释放 profile 锁（防 delayedStartupPromise 竞态）
+        await asyncio.to_thread(self._wait_profile_unlocked, profile_path)
+
+        launcher = getattr(self._pw, g["engine"])
+        kwargs = {
+            "headless": self.headless,
+            # 先用保守 1280×720 启动，后面根据真实屏幕再 set_viewport_size 调一次
+            "viewport": {"width": 1280, "height": 720},
+        }
+        if g["proxy"]:
+            kwargs["proxy"] = {"server": g["proxy"]}
+        if g.get("user_agent"):
+            kwargs["user_agent"] = g["user_agent"]
+        if g.get("executable_path"):
+            kwargs["executable_path"] = g["executable_path"]
+
+        # 启动 + 窗口可用性验证（最多 3 次）：new_page 失败 = 主窗口没起来 → 关掉重来
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                ctx = await launcher.launch_persistent_context(profile_path, **kwargs)
+            except Exception as e:
+                last_err = e
+                print(f"[pool] group={name} launch 失败({attempt+1}/3): {type(e).__name__}")
+                await asyncio.sleep(5)
+                await asyncio.to_thread(self._wait_profile_unlocked, profile_path)
+                continue
+            try:
+                # 窗口验证复用启动自带的初始页（绝不 new_page —— 那是空白 New Tab 越积越多的根源，
+                # 且 Firefox 刚启动时 new_page 可能抛 delayedStartupPromise 假阴性）
+                probe = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                await probe.goto("about:blank", timeout=10000)
+                await probe.evaluate("() => document.title")
+                # 真实屏幕 + DPR 自适应（ChatGPT P2 建议）
+                try:
+                    info = await probe.evaluate(
+                        "() => ({w: screen.availWidth, h: screen.availHeight, dpr: window.devicePixelRatio})"
+                    ) or {}
+                    vp = self._viewport(int(info.get("w", 1280)), int(info.get("h", 720)), float(info.get("dpr", 1)))
+                    await probe.set_viewport_size(vp)
+                except Exception:
+                    pass
+                # 探测页不关闭（留给 ensure_page 复用），只关掉多余的空白页
+                blanks = [p for p in ctx.pages if (p.url or "").startswith("about:")]
+                for extra in blanks[1:]:
+                    try:
+                        await extra.close()
+                    except Exception:
+                        pass
+                self.contexts[name] = ctx
+                await ctx.add_init_script(
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                )
+                self.group_pids[name] = self._guess_main_pid(name)
+                print(f"[pool] group={name} {g['engine']} launched ✓ (pid={self.group_pids.get(name)})")
+                return
+            except Exception as e:
+                last_err = e
+                print(f"[pool] group={name} 窗口验证失败({attempt+1}/3): {type(e).__name__} → 重启实例")
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+                await asyncio.sleep(5)
+                await asyncio.to_thread(self._wait_profile_unlocked, profile_path)
+        raise last_err or RuntimeError(f"group {name} 启动失败")
+
+    def _guess_main_pid(self, group: str) -> int | None:
+        """按【本组 profile 路径出现在命令行】精确匹配该组的 firefox 主进程；
+        匹配不到才退化为最老的 firefox 进程。"""
+        try:
+            import psutil  # type: ignore
+        except Exception:
+            return None
+        profile = self.groups.get(group, {}).get("profile") or ""
+        norm = os.path.normpath(profile).lower()
+        best_pid: int | None = None
+        best_ct: float | None = None
+        try:
+            for p in psutil.process_iter(["pid", "name", "create_time", "cmdline"]):
+                info = p.info or {}
+                if "firefox" not in str(info.get("name", "")).lower():
+                    continue
+                if not profile:
+                    continue
+                try:
+                    cmd = " ".join(info.get("cmdline") or []).lower().replace("/", "\\")
+                except Exception:
+                    cmd = ""
+                if norm in cmd:
+                    pid_i = int(info["pid"])
+                    ct = float(info.get("create_time") or 0)
+                    if best_pid is None or ct < best_ct:
+                        best_pid, best_ct = pid_i, ct
+        except Exception:
+            return None
+        # 匹配不到本组 profile 就返回 None（绝不 fallback 到"最老 firefox"——
+        # 那会把另一组的进程记到本组头上，pid 全串）
+        return best_pid
+
+    def note_activity(self, group: str):
+        """driver ask 期间调用：HealthMonitor 看到近期活动就不复活本组（防误杀在途请求）"""
+        self._last_activity[group] = time.time()
+
+    def group_busy(self, group: str, window: float = 150.0) -> bool:
+        return time.time() - self._last_activity.get(group, 0) < window
+
+    def _take_blank_page(self, ctx: BrowserContext) -> Page | None:
+        """取一个现成的 about:blank 页复用。
+        之前每次 new_page 都会让窗口多一个空白 New Tab（初始页永远留着没人用），
+        复用后空白 tab 不再越积越多。"""
+        for p in ctx.pages:
+            u = p.url or ""
+            if u == "about:blank" or u.startswith("about:newtab") or u.startswith("about:home"):
+                return p
+        return None
+
+    async def revive_group(self, name: str, escalate: bool = False):
+        """ChatGPT P0 建议：重启不是 retry，而是升级状态机
+        步骤（每步失败进入下一步）：
+          ① try reload 每个已打开 page（轻量）
+          ② close context 重开（中量）
+          ③ profile_rollback：把当前 active 归档，从 backup.zip 恢复或新建（重量，需要 cookie 重新注入由调用方处理）
+          ④ force_clean：taskkill 残留进程（Win 下用 os.kill/taskkill 兜底）
+        escalate=True 直接从 ② 开始（被 HealthMonitor 触发）。
+        """
+        print(f"[pool] revive_group({name}) escalate={escalate}")
+        self._clean_stop = False  # 异常路径禁止覆盖 backup.zip
+
+        ctx = self.contexts.get(name)
+        if ctx is not None and not escalate:
+            # ① 轻量：reload 已开 tab
+            try:
+                for p in list(ctx.pages):
+                    try:
+                        if not p.is_closed():
+                            await p.reload(timeout=15000)
+                    except Exception:
+                        pass
+                # reload 后做一次健康探针：evaluate title
+                if ctx.pages:
+                    try:
+                        await ctx.pages[0].evaluate("() => document.title", timeout=5000)
+                        print(f"[pool] revive({name}) step① reload OK")
+                        return
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        # ② 中量：关掉 context 再启动新的（profile 目录仍用当前 active）
+        old = self.contexts.pop(name, None)
+        if old:
+            try:
+                await old.close()
+            except Exception:
+                pass
+        try:
+            if self._pw is None:
+                await self.start()
+                if name in self.contexts:
+                    return
+            else:
+                await self._launch_group(name)
+                return
+        except Exception as e:
+            print(f"[pool] revive({name}) step② context restart fail: {type(e).__name__}: {e}")
+
+        # ③ 重量：profile rollback（把当前 active 归档 quarantine，恢复 backup 或新建）
+        print(f"[pool] revive({name}) step③ profile rollback…")
+        self.group_pids.pop(name, None)
+        self.profiles.ensure(name)  # quarantine 坏 active + 从 backup 恢复/新建
+        # 重写 self.groups[name].profile 指向新 active（下次 _launch_group 用）
+        self.groups[name]["profile"] = self.profiles.active_path(name)
+        try:
+            if self._pw is None:
+                await self.start()
+            else:
+                await self._launch_group(name)
+            print(f"[pool] revive({name}) step③ rollback OK（cookie 需要调用方重新注入）")
+            return
+        except Exception as e:
+            print(f"[pool] revive({name}) step③ rollback fail: {e}")
+
+        # ④ 兜底：杀进程清锁
+        print(f"[pool] revive({name}) step④ force clean…")
+        try:
+            import psutil  # type: ignore
+            for p in psutil.process_iter(["pid", "name"]):
+                try:
+                    nm = str((p.info or {}).get("name", "")).lower()
+                    if "firefox" in nm:
+                        try:
+                            p.terminate()
+                        except Exception:
+                            try:
+                                p.kill()
+                            except Exception:
+                                pass
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        time.sleep(3)
+        # 最后再兜底起一次；再失败就抛
+        if self._pw is None:
+            await self.start()
+        else:
+            await self._launch_group(name)
+
     async def start(self):
-        """启动每个分组的 Firefox 实例（窗口可见，登录态从 profile 恢复）"""
         if self._pw:
+            self._monitor.start()
             return
         self._pw = await async_playwright().start()
-        launcher = getattr(self._pw, self.engine)
-        for name, g in self.groups.items():
-            os.makedirs(g["profile"], exist_ok=True)
-            kwargs = {"headless": self.headless,
-                      "viewport": {"width": 1600, "height": 900}}  # 宽视口避免站点切移动端布局
-            if g["proxy"]:  # Firefox 不吃系统代理，必须显式指定
-                kwargs["proxy"] = {"server": g["proxy"]}
-            if g.get("user_agent"):  # 组级 UA 伪装（配合导入的 cf_clearance）
-                kwargs["user_agent"] = g["user_agent"]
-            self.contexts[name] = await launcher.launch_persistent_context(
-                g["profile"], **kwargs
-            )
-            # 基础反自动化指纹：隐藏 navigator.webdriver（缓解 Cloudflare/Turnstile 敏感度）
-            await self.contexts[name].add_init_script(
-                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-            )
+        for name in list(self.groups.keys()):
+            try:
+                await self._launch_group(name)
+            except Exception as e:
+                self.contexts.pop(name, None)
+                self.group_pids.pop(name, None)
+                print(f"[pool] group={name} 启动失败（跳过）: {type(e).__name__}: {e}")
+        # 起好之后开启 30s 健康探针后台
+        self._monitor.start()
 
     def context_for(self, adapter: Adapter) -> BrowserContext:
-        """按适配器分组找到所属浏览器实例"""
         if not self.contexts:
             raise RuntimeError("浏览器实例未启动，请先调用 pool.start()")
         ctx = self.contexts.get(adapter.group)
-        if ctx is None:  # 配置里缺 group 时兜底到第一个实例
+        if ctx is None:
             ctx = next(iter(self.contexts.values()))
         return ctx
 
     def find_page(self, adapter: Adapter) -> Page | None:
-        """在该实例已打开的标签页里找匹配站点（不新开）"""
-        for page in self.context_for(adapter).pages:
-            if any(m in page.url for m in adapter.url_match):
-                return page
+        try:
+            for page in self.context_for(adapter).pages:
+                if any(m in (page.url or "") for m in adapter.url_match):
+                    return page
+        except Exception:
+            return None
         return None
 
+    async def _check_cf(self, page: Page):
+        """任何 goto 之后统一检测 CF（ChatGPT P1 建议）。命中则等你手动过。
+        上限 10 分钟；超时 → 整组下线 15 分钟（GROUP_CF_BLOCKED，避免反复撞 CF 评分）；
+        页面死亡立即返回（交给 driver 的升级恢复流程处理）。"""
+        try:
+            await asyncio.sleep(1.5)  # 等 CF 重定向/iframe 插入
+            hit = await detect_cloudflare(page)
+        except Exception:
+            hit = None
+        if hit is None:
+            return
+        import sys
+        deadline = time.time() + 600  # 最多等 10 分钟
+        sys.stderr.write(
+            f"\n\n⚠️  [Cloudflare 检测] {hit}\n"
+            f"请在弹出的浏览器窗口里手动完成 Turnstile/滑块验证，通过后自动继续（最多等 10 分钟）。\n\n"
+        )
+        sys.stderr.flush()
+        while time.time() < deadline:
+            await asyncio.sleep(5)
+            try:
+                if page.is_closed():
+                    return  # 页面死了，交给上层升级恢复
+                if await detect_cloudflare(page) is None:
+                    return  # 已通过
+            except Exception:
+                return
+        # 等待超时 → 整组冷却 15 分钟
+        group = next((n for n, ctx in self.contexts.items() if ctx is page.context), None) or "?"
+        self._cf_blocked_until[group] = time.time() + CF_COOLDOWN_SEC
+        print(f"[pool] CF 等待超时(600s)：组 {group} 进入 15 分钟冷却（GROUP_CF_BLOCKED）")
+
     async def ensure_page(self, adapter: Adapter) -> Page:
-        """标签页优先级: 已开的站点标签 > 记忆的会话URL(恢复原会话) > 站点首页(新会话)"""
+        # CF 冷却检查：冷却期内快速失败（GroupBlocked），driver 不做无谓重试
+        until = self._cf_blocked_until.get(adapter.group, 0)
+        if time.time() < until:
+            raise GroupBlocked(
+                f"组 {adapter.group} CF 冷却中，还剩 {int(until - time.time())}s"
+            )
         page = self.find_page(adapter)
-        if page is not None and "about:blank" not in page.url:
-            return page  # 同一命令内多轮：直接复用现成标签页（含会话页）
-        # 无现成标签：优先恢复记忆的会话（站点原生上下文延续）
+        if page is not None and "about:blank" not in (page.url or ""):
+            return page
+        ctx = self.context_for(adapter)
         resume = self.remembered_session(adapter)
+        new_page = False
         if resume:
             if page is None:
-                page = await self.context_for(adapter).new_page()
+                # 复用现成空白页（没有才 new_page），窗口里不再无限堆 New Tab
+                page = self._take_blank_page(ctx) or await ctx.new_page()
+                new_page = True
             try:
                 await page.goto(resume, timeout=self.nav_timeout)
-                await asyncio.sleep(2.5)  # 等站点异步加载历史消息，baseline 才准
+                await asyncio.sleep(2.5)
+                await self._check_cf(page)
                 return page
+            except CloudflareChallenge:
+                raise
             except Exception:
-                pass  # 会话失效（被删/过期），降级到新会话
+                pass  # 会话失效降级新会话
         if page is None:
-            page = await self.context_for(adapter).new_page()
-        await page.goto(adapter.url, timeout=self.nav_timeout)
+            page = self._take_blank_page(ctx) or await ctx.new_page()
+            new_page = True
+        try:
+            await page.goto(adapter.url, timeout=self.nav_timeout)
+        except CloudflareChallenge:
+            raise
+        except Exception:
+            # 首次 goto 超时也让 CF 先跑一轮看是不是被拦
+            await self._check_cf(page)
+        if new_page:
+            await self._check_cf(page)
         return page
 
     async def stop(self):
-        for ctx in self.contexts.values():
+        try:
+            await self._monitor.stop()
+        except Exception:
+            pass
+        # 正常关闭 → 做一次 profile snapshot backup（异常路径不覆盖 backup.zip，ChatGPT 明确要求）
+        if self._clean_stop:
+            for name in self.groups:
+                # snapshot 有 1h 节流冷却，正常关闭不会超频繁
+                self.profiles.snapshot(name, force=False)
+        for name, ctx in list(self.contexts.items()):
             try:
                 await ctx.close()
             except Exception:
                 pass
         self.contexts.clear()
+        self.group_pids.clear()
         if self._pw:
-            await self._pw.stop()
+            try:
+                await self._pw.stop()
+            except Exception:
+                pass
             self._pw = None

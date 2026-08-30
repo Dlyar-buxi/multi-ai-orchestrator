@@ -1,13 +1,31 @@
-# 选择器均为初版候选（从上到下依次匹配），站点改版后在此校准即可，无需改代码
+# ChatGPT 适配器 —— 按 ChatGPT P1 建议重排选择器
+# 原则：不绑定内部可变 id（如 #mobile-composer-prompt），优先 data-testid + :visible，
+# 同时兼容 Firefox 140 Playwright UA（移动/兼容形态）和桌面版 ProseMirror。
 name: chatgpt
 group: private
 url: https://chatgpt.com/
 url_match: ["chatgpt.com"]
+# ChatGPT P1 建议：页面进入输入流程前，先等 composer 的 contenteditable/textarea 之一真的出现且 innerText 可写
+ready_function: |
+  () => {
+    const t = document.querySelector('textarea[data-testid="prompt-textarea"]');
+    if (t) return true;
+    const c = document.querySelector('div[contenteditable="true"]#prompt-textarea') ||
+              document.querySelector('div.ProseMirror[contenteditable="true"]') ||
+              document.querySelector('[contenteditable="true"]');
+    return !!(c && (c.innerText !== undefined || (c.getAttribute('contenteditable') === 'true')));
+  }
 input_selectors:
-  - "#mobile-composer-prompt"        # Firefox UA 下的 composer（实测命中）
-  - ".wm-composer-textarea"
-  - "#prompt-textarea"
+  # ChatGPT P1 建议 1 位：data-testid 语义稳定，Playwright 默认只匹配可见（等价 :visible）
   - "textarea[data-testid='prompt-textarea']"
+  - "#prompt-textarea"
+  # 兼容：Firefox UA 下旧移动版可能渲染 #mobile-composer-prompt（作为兜底，不作首候选）
+  - "#mobile-composer-prompt"
+  - ".wm-composer-textarea"
+  # ChatGPT P1 建议兜底：Chrome/Edge 桌面版 ProseMirror 可见 div
+  - "div[contenteditable='true']#prompt-textarea"
+  - "div.ProseMirror[contenteditable='true']"
+  - "div[contenteditable='true']"
 send_selectors:
   - "button[data-testid='send-button']"
 send_key: Enter
