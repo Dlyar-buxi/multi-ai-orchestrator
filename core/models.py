@@ -16,6 +16,25 @@ class Reply:
     ts: float = field(default_factory=time.time)
 
 
+@dataclass
+class ReplyState:
+    """回复结束判定的评分结果（chatgpt 2026-08-31「判定」咨询落地）。
+
+    旧判据只有一条"文本连续 stability_ms 没变"，长文本生成中途思考停顿 >3s
+    就会被提前截断。改成多信号加权评分：
+      Layer1 文本稳定（权重随配置自适应）
+      Layer2 Stop 按钮消失 / Send 按钮出现
+      Layer3 存在足够长度的 assistant 文本
+    总分 >= done 阈值 → 进入 grace + hash 二次校验，通过才真正结束。
+    """
+    confidence: float = 0.0
+    reason: list = field(default_factory=list)   # 命中的判据说明，便于排查误判
+    finished: bool = False
+
+    def __str__(self) -> str:
+        return f"ReplyState(conf={self.confidence:.2f}, finished={self.finished}, reason={','.join(self.reason)})"
+
+
 class SessionLog:
     """把每次交互追加写入 jsonl，便于回溯（文件管理交给 Trae/Git）"""
 

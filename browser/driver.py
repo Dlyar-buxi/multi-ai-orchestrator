@@ -21,6 +21,15 @@ from agents.registry import Adapter
 from browser.pool import BrowserPool, GroupBlocked
 from browser.guard import detect_cloudflare
 from browser import block_detector
+# 顶层 import，不用函数体内 inline import —— inline import 在模块加载时不执行，
+# `import browser.driver` 烟测会假通过（2026-08-31 TargetClosedError 事故）
+from core.models import ReplyState
+# 结构完整性校验（第 2 轮全员咨询：判"说完了"不能只看 DOM 稳定）
+from core.reply_validator import structural_complete
+# 顶层 import，不要写成函数体内 inline import ——
+# 【踩坑】inline import 在模块加载时不执行，py_compile / import 都是假绿，
+# 只有真正跑到那行才会暴露 ImportError。
+from browser.mdextract import extract_markdown_safe
 
 
 class WebAgentDriver:
@@ -31,6 +40,7 @@ class WebAgentDriver:
         self.stability_ms = int(b.get("stability_ms", 2500))
         self.poll_ms = int(b.get("poll_interval_ms", 800))
         self.reply_timeout = int(b.get("reply_timeout", 300))
+        self.last_reply_state = None     # 末次结束判定的评分详情，便于排查误判
 
     # ---------- 对外主流程（ChatGPT P0 状态机恢复） ----------
     def _plan_mode(self, prompt: str) -> tuple[bool | None, int]:
@@ -48,13 +58,38 @@ class WebAgentDriver:
     async def ask(self, prompt: str) -> str:
         """三层升级恢复（attempt 0-3）：正常 → page.reload → revive → revive escalate。
         每次发送前跑 BlockDetector（草稿 dialog 自动 Discard / 登录过期 / error page）；
-        GroupBlocked（CF 冷却）不做无谓重试，直接上抛。"""
+        GroupBlocked（CF 冷却）不做无谓重试，直接上抛。
+
+        【错误分类】（chatgpt 明早优先级 1，2026-08-31 落地）
+        - 明确可分类的（PWTargetClosed / block_detector 命中 / 4 次自救后按 string match）
+          以 core.errors.RecoverableError 子类抛出；orchestrator 看到 RecoverableError 可
+          按错误类型路由到 revive_group / wait_proxy / pause_human / refresh_login。
+        - 未分类的 Exception 原样 raise——**不**包装（吞代码 bug 是大忌，参见 chatgpt ⚠️ 坑 1）。
+        - 内层 4 次自救（reload / revive_group / escalate）只覆盖"瞬时抖动"，
+          决定性恢复留给 orchestrator（参考 chatgpt part3 明早优先级 1）。
+        """
+        # 【踩坑 2026-08-31】TargetClosedError 不在 playwright.async_api 的公开导出里
+        # （那里只有 Error / TimeoutError / WebError），实际定义在内部模块
+        # playwright._impl._errors。照 chatgpt 示例写 `from playwright.async_api import
+        # TargetClosedError` 会 ImportError。
+        # 更坑的是：这是函数体内 inline import，模块加载时不执行，所以 `import browser.driver`
+        # 烟测会假通过——必须跑真实 e2e 调用链才能暴露。
+        from playwright._impl._errors import TargetClosedError as PWTargetClosed
+        from core.errors import (
+            AgentRuntimeError,
+            CloudflareChallenge,
+            LoginExpired,
+            ProxyDownError,
+            TargetClosedError,
+        )
+
         self._desired_mode, self._reply_timeout_eff = self._plan_mode(prompt)
         self.pool.note_activity(self.adapter.group)  # 在途请求标记：HealthMonitor 活动期禁 revive
         if self._desired_mode is not None:
             print(f"[driver] {self.adapter.name} 动态模式: "
                   f"{'DeepThink ON' if self._desired_mode else 'DeepThink OFF'} "
                   f"(timeout={self._reply_timeout_eff}s)")
+        name, group = self.adapter.name, self.adapter.group
         last_err: Exception | None = None
         for attempt in range(4):
             try:
@@ -62,14 +97,19 @@ class WebAgentDriver:
                 # ChatGPT 第二轮第一优先：发送前阻塞检测（能自动处理的自动处理）
                 blocker = await block_detector.handle(page, self.adapter)
                 if blocker == "login_expired":
-                    raise RuntimeError(f"[{self.adapter.name}] 登录过期（URL 命中 login_hints），需重新注入 cookie")
+                    raise LoginExpired(
+                        message=f"[{name}] 登录过期（block_detector 命中）",
+                        agent=name, group=group,
+                    )
                 if blocker == "site_verification":
-                    raise RuntimeError(
-                        f"[{self.adapter.name}] 站点滑块验证拦截（Access Verification）——"
-                        f"需人工过滑块或更换入口 URL"
+                    raise CloudflareChallenge(
+                        message=f"[{name}] 站点滑块验证拦截（Access Verification）",
+                        agent=name, group=group,
                     )
                 if blocker == "error_page":
-                    raise RuntimeError(f"[{self.adapter.name}] Error page（5xx/出错了），稍后重试")
+                    # 暂不归类为 RecoverableError——语义是"服务端 5xx"还是"adapter 适配失败"
+                    # 都不一定可恢复（取决于站点稳定性），先当未分类走 4 次自救兜底
+                    raise RuntimeError(f"[{name}] Error page（5xx/出错了），稍后重试")
                 url_before = page.url or ""
                 # 指纹锚点：必须等渲染稳定后再取，否则 hydration 刷出的历史消息会被当成新回复
                 anchor = await self._stable_anchor(page)
@@ -87,8 +127,16 @@ class WebAgentDriver:
 
                 if attempt >= 2:
                     # attempt2+：升级到 pool.revive_group；attempt3 escalate=True（profile rollback）
+                    # 传 culprit + only_page：让 revive 知道是我（name）触发的、
+                    # 我这一页要 reload，而**别人的页面不能碰**。
+                    # 【事故 2026-08-31】不传的话 revive 会无差别 reload 全组页面、
+                    # 甚至 close 整个 context，同组其他站点正在生成的回复全部被干掉
+                    # （doubao 一家失败 → qwen/yuanbao/chatglm 三家 70.2s TargetClosedError）。
                     try:
-                        await self.pool.revive_group(self.adapter.group, escalate=(attempt >= 3))
+                        await self.pool.revive_group(
+                            self.adapter.group, escalate=(attempt >= 3),
+                            culprit=name, only_page=page,
+                        )
                     except Exception as e:
                         last_err = e
                         continue
@@ -105,16 +153,42 @@ class WebAgentDriver:
                         break
                 if jumped:
                     anchor = {"count": 0, "text": ""}   # 跳到新会话页：页面上是空的
-                await self._wait_reply(page, anchor)
+                # 登记"我正在等回复"：revive 靠它避免把我的页面当成别人的一起 reload/关掉
+                self.pool.mark_busy(group, name, page)
+                try:
+                    await self._wait_reply(page, anchor)
+                finally:
+                    self.pool.mark_idle(group, name)
                 text = await self._extract(page)
                 self.pool.remember_session(self.adapter, page.url)
                 return text
             except GroupBlocked:
-                raise  # CF 冷却期：重试无意义，快速失败
+                raise  # CF 冷却期：重试无意义，快速失败（已在 browser/pool.py 定义）
+            except AgentRuntimeError:
+                # 已经是分类好的（RecoverableError / SelectorBroken）——raise 给 orchestrator
+                raise
+            except PWTargetClosed as e:
+                # Playwright 原始异常 → 转我们的 TargetClosedError
+                raise TargetClosedError(
+                    message=f"[{name}] playwright target closed: {str(e)[:200]}",
+                    agent=name, group=group,
+                ) from e
             except Exception as e:
                 last_err = e
-                print(f"[driver] {self.adapter.name} ask fail(attempt={attempt}/3): {type(e).__name__}: {str(e)[:120]}")
+                print(f"[driver] {name} ask fail(attempt={attempt}/3): {type(e).__name__}: {str(e)[:120]}")
         assert last_err is not None
+        # 4 次自救后仍失败，按 string match 分类 raise（给 orchestrator 一眼能看懂的错误）
+        msg = str(last_err).lower()
+        if "proxy" in msg or "socks5" in msg or "tunnel" in msg or "err_proxy" in msg:
+            raise ProxyDownError(
+                message=f"[{name}] 4 次自救后仍失败（疑似代理）: {str(last_err)[:200]}",
+                agent=name, group=group,
+            ) from last_err
+        if "cloudflare" in msg or "challenge" in msg or "just a moment" in msg:
+            raise CloudflareChallenge(
+                message=f"[{name}] 4 次自救后仍失败（疑似 CF）: {str(last_err)[:200]}",
+                agent=name, group=group,
+            ) from last_err
         raise last_err
 
     # ---------- 定位 ----------
@@ -122,36 +196,74 @@ class WebAgentDriver:
                       editable: bool = False) -> Locator:
         """ChatGPT 第二轮建议：候选过滤用 visible + editable + enabled 组合
         （不在 selector 字符串里加 :visible，保持 Playwright 扩展语法兼容性）。
-        editable 只对输入框开启——发送按钮是 button，不是 editable。"""
+        editable 只对输入框开启——发送按钮是 button，不是 editable。
+
+        【重大修复 2026-08-31】原来写死 `page.locator(sel).last`：
+        有多个匹配时直接取最后一个，而**最后一个常常是历史消息里的只读渲染块**。
+        doubao 实锤：`.tiptap.ProseMirror` 命中了一个 contenteditable='false' 的元素，
+        Playwright 的 is_editable() 对它照样返回 True（只查元素自身，不逐层看祖先），
+        于是 insert_text 读回 0 字符、type 只进去 20 字符，最终报
+        "write-read-back 未通过"——看起来像发送链路坏了，**其实定位就错了**。
+
+        改为：遍历全部匹配，从后往前挑第一个**真正可编辑**的。
+        """
         self.last_hit_selector = None
         deadline = time.time() + timeout / 1000
         while time.time() < deadline:
             for sel in selectors:
-                loc = page.locator(sel).last
                 try:
-                    if not await loc.count():
+                    base = page.locator(sel)
+                    n = await base.count()
+                    if not n:
                         continue
-                    if not await loc.is_visible():
-                        continue
-                    if editable:
-                        # 排除 aria-hidden 隐藏 fallback（如 chatgpt 的同名 fallback textarea）
-                        try:
-                            if await loc.get_attribute("aria-hidden") == "true":
-                                continue
-                        except Exception:
-                            pass
-                        if not await loc.is_editable():
+                    # 从后往前：真输入框通常靠后，但只读块也可能在最后，所以逐个验
+                    for i in range(n - 1, -1, -1):
+                        cand = base.nth(i)
+                        if not await cand.is_visible():
                             continue
-                    if not await loc.is_enabled():
-                        continue
-                    self.last_hit_selector = sel
-                    return loc
+                        if editable:
+                            # 排除 aria-hidden 隐藏 fallback（如 chatgpt 的同名 fallback textarea）
+                            try:
+                                if await cand.get_attribute("aria-hidden") == "true":
+                                    continue
+                            except Exception:
+                                pass
+                            if not await self._truly_editable(cand):
+                                continue
+                        if not await cand.is_enabled():
+                            continue
+                        self.last_hit_selector = f"{sel}[{i}]" if n > 1 else sel
+                        return cand
                 except PWTimeout:
                     continue
             await asyncio.sleep(0.3)
         raise RuntimeError(
             f"[{self.adapter.name}] 未找到元素，候选选择器全部失效: {selectors}"
         )
+
+    @staticmethod
+    async def _truly_editable(loc: Locator) -> bool:
+        """严格判定"这个元素真的能打字"。
+
+        Playwright 的 is_editable() 不够：它只看元素自身属性，
+        而 contenteditable 是可继承的——任一祖先写了 contenteditable='false'，
+        整棵子树都不可编辑，is_editable() 却可能照样返回 True。
+        """
+        try:
+            return bool(await loc.evaluate("""e => {
+                if (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT')
+                    return !e.disabled && !e.readOnly;
+                // 逐层向上：任一祖先显式 false → 不可编辑
+                let n = e;
+                while (n && n.nodeType === 1) {
+                    if (n.getAttribute && n.getAttribute('contenteditable') === 'false')
+                        return false;
+                    n = n.parentElement;
+                }
+                return e.isContentEditable === true;
+            }"""))
+        except Exception:
+            return False
 
     async def _count_assistant_blocks(self, page: Page) -> int:
         try:
@@ -172,28 +284,119 @@ class WebAgentDriver:
         return {"count": count, "text": await self._last_nonempty_text(page)}
 
     async def _stable_anchor(self, page: Page, timeout: float = 12.0) -> dict:
-        """等页面渲染稳定后再取锚点：连续两次采样（间隔 1.5s）完全一致才采用。
+        """等页面渲染稳定后再取锚点：连续两次采样（间隔 1.5s）完全一致**且非空**才采用。
         必须在发送前调用——若 goto 返回后 hydration 未完成就取锚点，会取到空锚点，
-        之后 hydration 刷出历史消息，历史消息会被误判成"新回复"。"""
+        之后 hydration 刷出历史消息，历史消息会被误判成"新回复"。
+
+        【非空约束是必须的】原实现只判"两次一致"，但页面冷启动时连续两次采样都会是
+        {count:0, text:""}——"两次都是空"同样满足"两次一致"，于是被误判为"已稳定"
+        并返回空锚点。空锚点一旦传入 _wait_reply，指纹判据 `text != anchor_text`
+        对任何非空文本都成立，页面上一条陈年残留消息（如 probe 留下的"收到"）会立刻
+        被当成"本次新回复"返回——实测 cli.py ask chatgpt 冷启动 15.8s 返回"收到"就是这个原因。
+        （同浏览器内第二次调用页面已热，反而正常，所以这个 bug 只在冷启动首现。）
+        """
         prev = await self._anchor(page)
         deadline = time.time() + timeout
         while time.time() < deadline:
             await asyncio.sleep(1.5)
             cur = await self._anchor(page)
-            if cur["count"] == prev["count"] and cur["text"] == prev["text"]:
+            stable = cur["count"] == prev["count"] and cur["text"] == prev["text"]
+            # 空锚点 = 历史消息尚未渲染，不等于"稳定"，必须继续等
+            if stable and (cur["count"] > 0 or cur["text"]):
                 return cur
             prev = cur
         return prev
 
+    # ---------- 结束判定配置归一化（chatgpt 2026-08-31「判定」咨询） ----------
+    def _stream_cfg(self) -> dict:
+        """归一化 streaming 配置，兼容两种 YAML 写法：
+          列表式（旧，7 个站点在用）：streaming_hints: ["button[aria-label='Stop generating']"]
+          字典式（新）：            streaming_hints:
+                                      stop_selectors: [...]
+                                      send_selectors: [...]
+                                      generating_selectors: [...]   # 可选
+        返回 {"generating": [...], "stop": [...], "send": [...]}。"""
+        sh = self.adapter.__dict__.get("streaming_hints") or []
+        if isinstance(sh, dict):
+            stop = list(sh.get("stop_selectors") or [])
+            send = list(sh.get("send_selectors") or [])
+            gen = list(sh.get("generating_selectors") or sh.get("hints") or [])
+            # 未显式给 generating 时，stop 命中即视为"生成中"，与旧列表语义一致
+            return {"generating": gen or stop, "stop": stop, "send": send}
+        return {"generating": list(sh), "stop": [], "send": []}
+
+    def _reply_policy(self) -> dict:
+        """读取 adapter 的 reply_policy（可不配，用默认值）。
+        stability_ms 不再一刀切 2500：长文本中途停 3~5s 很正常（GPT 长推理 /
+        Claude 长文档 / DeepSeek 思考模式），按已生成长度分级。"""
+        rp = self.adapter.__dict__.get("reply_policy") or {}
+        st = rp.get("stability") or {}
+        thr = rp.get("confidence_threshold") or {}
+        return {
+            "short_chars": int(st.get("short_chars", 2000)),
+            "normal_chars": int(st.get("normal_chars", 8000)),
+            "short_ms": int(st.get("short_ms", self.stability_ms)),
+            "normal_ms": int(st.get("normal_ms", max(self.stability_ms, 4000))),
+            "long_ms": int(st.get("long_ms", max(self.stability_ms, 7000))),
+            "grace_ms": int(rp.get("grace_ms", 1500)),
+            "observe_grace_ms": int(rp.get("observe_grace_ms", 8000)),
+            # 【第 3 轮全员咨询 · qwen / deepseek / yuanbao 三家一致】
+            # 无任何 DOM 信号的站点（既没有 stop/send 选择器、streaming hint 也没命中过）
+            # 专用收尾阈值。默认 8s。
+            # 为什么要单独一条：doubao 每次都要靠 15s 的 force finish 才收尾（conf=0.46），
+            # 因为 doubao.yaml 是旧列表式写法，stop/send 选择器都是空的，
+            # .stop-button 也从未命中 → saw_stream 恒 False → w_stop 贡献 0 →
+            # 归一化后最高只有 0.35/0.85 + 0.05 = 0.46，永远够不着 0.90。
+            # 三家建议一致：别指望 selector，改用**长度增量停滞**当主判据：
+            #   qwen:     每 500ms 采样，连续 4 次无增长且总长 >= 80 字符即完成
+            #   deepseek: 长度增量轮询 + 硬超时 180s + 连续 5s 无变化即收尾
+            #   yuanbao:  selector 降级为快通道，无信号判据做成主判据，按站点配置化
+            # 取值 8s 是折中：qwen 说 2s、deepseek 说 5s，但 LLM 生成中途真会停 5s 以上
+            # （思考模式、工具调用、长 Markdown 重排），砍太狠会收获半截答案。
+            # 判完之后还有 structural_complete() 兜底校验（已修好围栏误判），
+            # 所以放 8s 也不会把截断内容当完成。
+            "no_signal_finish_ms": int(rp.get("no_signal_finish_ms", 8000)),
+            "done_conf": float(thr.get("done", 0.90)),
+            "observe_conf": float(thr.get("observe", 0.70)),
+        }
+
+    def _stability_limit(self, chars: int, pol: dict) -> int:
+        """按已生成长度选稳定阈值：<2k → short / <8k → normal / 否则 long。"""
+        if chars < pol["short_chars"]:
+            return pol["short_ms"]
+        if chars < pol["normal_chars"]:
+            return pol["normal_ms"]
+        return pol["long_ms"]
+
     async def _streaming(self, page: Page) -> bool:
         """是否处于流式生成中（YAML streaming_hints 任一命中即真）。未配则恒 False。"""
-        for sel in list(self.adapter.__dict__.get("streaming_hints") or []):
+        for sel in self._stream_cfg()["generating"]:
             try:
                 if await page.locator(sel).count():
                     return True
             except Exception:
                 continue
         return False
+
+    async def _any_visible(self, page: Page, selectors: list) -> bool:
+        """任一 selector 命中且可见即真。单个 selector 抛异常不影响其余（kimi 旧 bug 教训）。"""
+        for sel in selectors:
+            try:
+                loc = page.locator(sel).last
+                if await loc.count() and await loc.is_visible():
+                    return True
+            except Exception:
+                continue
+        return False
+
+    @staticmethod
+    def _norm_hash(text: str) -> str:
+        """归一化文本 hash —— 用于 grace 后的二次校验。
+        注意 hash 的对象是 **normalized_text** 而不是 outerHTML：很多站点在生成结束
+        后还会补 citation / footer / 操作按钮，outerHTML 会变，纯文本不会。"""
+        import hashlib
+        norm = re.sub(r"\s+", " ", (text or "").strip())
+        return hashlib.md5(norm.encode("utf-8", "ignore")).hexdigest()
 
     NOISE_RE = re.compile(
         r"^(you are providing feedback|claude responded:|正在提供反馈|请提供反馈|复制|重新生成|收起|展开|"
@@ -222,7 +425,13 @@ class WebAgentDriver:
             try:
                 if not await el.is_visible():
                     continue
-                text = self._clean(await el.inner_text())
+                # 【重大修复 2026-08-31】原来是 `self._clean(await el.inner_text())`。
+                # innerText 是**渲染后**文本，Markdown 语法标记不在渲染结果里：
+                # 表格的 | 变 tab 且分隔行消失，代码块的 ``` 只剩语言标签和"Run"按钮。
+                # 后果是 structural_complete() 的围栏配对/表格闭合两条判据恒为通过（死代码），
+                # 且黑板要求的 ```json 包裹结构化数据根本解析不出来。
+                # 改成 DOM → Markdown 保真抽取，innerText 降级为兜底。
+                text = self._clean(await extract_markdown_safe(el, el.inner_text))
                 if text and not self.NOISE_RE.match(text[:60]):
                     return text
             except PWTimeout:
@@ -326,14 +535,15 @@ class WebAgentDriver:
             except Exception:
                 pass
 
-    # ---------- 读回：textarea=value, contenteditable=textContent+innerText 组合 ----------
+    # ---------- 读回：textarea=value, contenteditable=优先 textContent（更原始，避开 innerText 渲染层处理） ----------
     async def _read_back(self, page: Page, box: Locator) -> str:
         try:
             raw = await box.evaluate(
                 """e => {
                     if (e.tagName === 'TEXTAREA' || e.tagName === 'INPUT') return (e.value ?? '').toString();
-                    // contenteditable (tiptap / ProseMirror)
-                    const t = (e.innerText ?? e.textContent ?? '').toString();
+                    // contenteditable (tiptap / ProseMirror)：textContent 不被渲染层换行处理，
+                    // 保留原文（innerText 会把 <div> 段落拼成无换行，不同编辑器的渲染差异导致 read-back 不匹配）
+                    const t = (e.textContent ?? e.innerText ?? '').toString();
                     return t.replace(/\\u200b/g, '').replace(/\\u00a0/g, ' ');
                 }"""
             )
@@ -356,33 +566,69 @@ class WebAgentDriver:
 
     async def _write_and_verify(self, page: Page, box: Locator, prompt: str) -> bool:
         """写入后读回；若不匹配则清掉重写。返回是否验证通过。
-        对比规则：空白不敏感（ProseMirror 会把 \\n\\n 渲染为空格/单换行，innerText 读回后
-        与原文逐字比必挂）——先把两边所有空白字符去掉再比相等/包含。"""
+        严格相等/包含匹配：空白不敏感（ProseMirror 会把 \\n\\n 渲染为空格/单换行）。
+        宽松匹配（qwen 等长 prompt 场景）：前 200 字符一致 + 长度差 ≤ 5%，
+        容忍插入时因字数限制/换行渲染造成的尾部差异。匹配即返回 True，**不再清空**——
+        否则会把成功写入的内容误删（qwen 实测：用户看到「写了又删又写」就是这个循环）。"""
         ws = lambda s: "".join(str(s).split())
+        N = 200
         want = ws(prompt)
-        # 先确保焦点
-        await self._focus_input(page, box)
-        await asyncio.sleep(0.2)
-        # insert_text：文本式写入，剪贴板通道，中文/换行/多段文本可靠
-        try:
-            await page.keyboard.insert_text(prompt)
-        except Exception:
-            # insert_text 在少数 input 不可用时退化 type
-            await page.keyboard.type(prompt, delay=10)
-        await asyncio.sleep(0.35)
-        got = ws(await self._read_back(page, box))
-        if want and (got == want or want in got):
+
+        # 写入方法按可靠性排序。**insert_text 打头**是为了不给已验证站点引入变化
+        # （ChatGPT / qwen / yuanbao / deepseek 一直走这条路且稳定）；
+        # fill 排第二，是因为 doubao 实测在 ProseMirror 上：
+        #   insert_text → 读回 0 字符    type → 只读回 22/132 字符    fill → 132 字符全等
+        # 缺了 fill 这一档，doubao 就只能一路失败到"发送链路坏了"的假象。
+        methods = ("insert_text", "fill", "type")
+
+        for round_idx in range(2):
+            for m in methods:
+                await self._focus_input(page, box)
+                await asyncio.sleep(0.2)
+                if not await self._write_once(page, box, prompt, m):
+                    continue
+                await asyncio.sleep(0.35)
+                got = ws(await self._read_back(page, box))
+                if self._write_matches(want, got, N):
+                    if m != "insert_text" or round_idx:
+                        print(f"[driver] {self.adapter.name} write 通过"
+                              f"（方法={m}，第{round_idx + 1}轮）")
+                    return True
+                # 不匹配 → 清掉，换下一种方法重试
+                await self._clear_box(page, box)
+                await asyncio.sleep(0.25)
+            await asyncio.sleep(0.3)
+        return False
+
+    @staticmethod
+    def _write_matches(want: str, got: str, N: int = 200) -> bool:
+        """读回内容是否算"写对了"。严格相等/包含，或前 N 字符一致 + 长度差 ≤5%。"""
+        if not want or not got:
+            return False
+        if got == want or want in got:
             return True
-        # 第一次不通过 → 清掉再重写一次（Ctrl+A/Backspace/重写）
-        await self._clear_box(page, box)
-        await asyncio.sleep(0.3)
+        if want[:N] == got[:N]:
+            tol = max(20, int(len(want) * 0.05))
+            if abs(len(want) - len(got)) <= tol:
+                return True
+        return False
+
+    async def _write_once(self, page: Page, box: Locator, prompt: str,
+                          method: str) -> bool:
+        """用指定方法写一次。只管写，不做校验；失败返回 False 由调用方换方法。"""
         try:
-            await page.keyboard.insert_text(prompt)
+            if method == "fill":
+                await box.fill(prompt)
+            elif method == "insert_text":
+                # 文本式写入，剪贴板通道，中文/换行/多段文本可靠
+                await box.click(timeout=5000)
+                await page.keyboard.insert_text(prompt)
+            else:
+                await box.click(timeout=5000)
+                await page.keyboard.type(prompt, delay=10)
+            return True
         except Exception:
-            await page.keyboard.type(prompt, delay=10)
-        await asyncio.sleep(0.35)
-        got2 = ws(await self._read_back(page, box))
-        return bool(want) and (got2 == want or want in got2)
+            return False
 
     # ---------- 发送：write-read-back + 发送确认3判据 + 3次整段重试 ----------
     async def _send(self, page: Page, prompt: str, anchor: dict | None = None):
@@ -442,18 +688,53 @@ class WebAgentDriver:
 
     # ---------- 等待回复 ----------
     async def _wait_reply(self, page: Page, anchor: dict):
-        """等待新回复。判据（两条互补，都不依赖 count > baseline）：
-          A. 流式站点（YAML 配了 streaming_hints）：hint 出现即生成开始 → 之后走文本稳定判定；
-          B. 通用指纹：末块文本 != 锚点文本 → 视为新回复 → 连续 stability_ms 不变即完成。
+        """等待新回复 —— **多信号加权评分模型**（chatgpt 2026-08-31「判定」咨询落地）。
+
+        为什么改：旧判据只有一条"末块文本连续 stability_ms 没变"。流式 LLM 输出不是连续
+        字符流——思考模式会停顿、工具调用阶段会停 DOM 更新、长 Markdown 渲染时"文本没变但
+        正在重排"。实测 GPT 长推理 / Claude 长文档 / DeepSeek 思考模式经常中途停 >3s，
+        2.5s 的固定阈值会把半截答案当完成。
+
+        新的判据（权重按站点配置自适应，且**归一化**）：
+          Layer1 文本稳定      —— 阈值按已生成长度分级（<2k 2.5s / <8k 4s / 否则 7s）
+          Layer2 Stop→Send     —— 停止按钮消失 + 发送按钮出现（最有价值的判据）
+          Layer3 文本长度 > 20 —— 佐证，防止空块/噪声被当成回复
+        置信度 = 已命中核心信号权重 / 本站点可用的核心信号权重（只加分不进分母的佐证项另算）
+        → >= done(0.90)：grace 1.5s + 归一化文本 hash 二次校验，相同才结束
+        → 0.70~0.90：观察带，hash 持续不变达 8s 也结束（防某信号在该站点永不出现）
+        → < 0.70：继续等
+        另有强制兜底：文本稳定达 3 倍阈值（≥15s）直接结束，防 selector 全失效时挂死 300s。
+
+        坑（chatgpt 明确指出）：
+          - Stop→Send 不能做成 `if not stop and send` 的绝对条件：Stop 消失到 Send 出现
+            中间有 300~800ms toolbar rerender 两者都不可见，会漏判。要看三者的**加权组合**。
+          - hash 的对象必须是 normalized_text，不是 outerHTML —— 生成结束后页面还会补
+            citation / footer / 操作按钮，outerHTML 必然变。
+
         count 基线已废弃：SPA hydration 会重挂载 DOM，count 可能先虚高后回落，
-        导致新块永远追不上 baseline（ChatGPT 假超时的根因）。"""
+        导致新块永远追不上 baseline（ChatGPT 假超时的根因）。
+        """
         timeout = getattr(self, "_reply_timeout_eff", None) or self.reply_timeout
         start = time.time()
-        stable_deadline = self.stability_ms / 1000
+        pol = self._reply_policy()
+        scfg = self._stream_cfg()
+        has_stream = bool(scfg["generating"])
+        has_stop_send = bool(scfg["stop"] or scfg["send"])
+        # 权重自适应：没有任何流式信号时，文本稳定就是唯一判据，必须给到能单独过线的权重
+        if has_stop_send:
+            w_stable, w_stop, w_send = 0.35, 0.25, 0.25
+        elif has_stream:
+            w_stable, w_stop, w_send = 0.35, 0.50, 0.00   # hint 从有变无本身是强信号
+        else:
+            w_stable, w_stop, w_send = 0.90, 0.00, 0.00
+        w_text = 0.05        # len(text)>20 的佐证加分（不进分母，见下方 D 段说明）
+
         anchor_text = (anchor.get("text") or "").strip()
-        has_stream = bool(self.adapter.__dict__.get("streaming_hints"))
+        saw_stream = False          # 是否真的观察到过"生成中"状态
         last_text, stable_since = "", None
+        observe_since = None    # 观察带（0.70~0.90）进入时刻
         polls = 0
+        incomplete_noticed: set[str] = set()   # 同一原因只提示一次，避免刷屏
         while time.time() - start < timeout:
             polls += 1
             # 等回复也算组活动（DeepThink 可等 900s），期间 HealthMonitor 不复活本组
@@ -468,24 +749,218 @@ class WebAgentDriver:
                 if blocker in ("login_expired", "error_page"):
                     raise RuntimeError(f"[{self.adapter.name}] 等待回复时检测到阻塞: {blocker}")
 
-            # A. 流式判据：生成中 → 清空锚点（后续任何非空文本都算新回复）并重置稳定计时
-            if has_stream and await self._streaming(page):
-                anchor_text = ""
-                last_text, stable_since = "", None
+            # A. 流式判据：hint 命中 = 正在生成，绝不做"完成"判定（kimi 旧 bug：
+            # 检测到流式的瞬间就把 anchor_text 置空，导致生成中途任一段稳定 2.5s 就误判完成）。
+            # 正确做法：只在 hint 从「有」变「无」时才放开锚点。
+            if has_stream:
+                on = await self._streaming(page)
+                if on:
+                    saw_stream = True
+                    last_text, stable_since = "", None
+                    await asyncio.sleep(self.poll_ms / 1000)
+                    continue
+                if saw_stream:
+                    # 生成结束：放开锚点进入文本稳定判定
+                    anchor_text = ""
+
+            # B. 指纹判据 —— 没有新文本就啥也不评
+            text = await self._last_nonempty_text(page)
+            if not (text and text != anchor_text):
                 await asyncio.sleep(self.poll_ms / 1000)
                 continue
 
-            # B. 指纹判据
-            text = await self._last_nonempty_text(page)
-            if text and text != anchor_text:
-                if text == last_text:
-                    if stable_since and time.time() - stable_since >= stable_deadline:
+            # C. 维护稳定计时
+            if text == last_text:
+                stable_ms = (time.time() - stable_since) * 1000 if stable_since else 0.0
+            else:
+                stable_since = time.time()
+                last_text = text
+                stable_ms = 0.0
+
+            # D. 三层评分 → **归一化置信度**（我在 chatgpt 原方案上打的补丁）
+            # chatgpt 给的是绝对权重（0.35+0.25+0.25+0.10=0.95 vs 阈值 0.90），
+            # 但"与"逻辑下任一信号缺失就够不着阈值。实测两个真实缺口：
+            #   ① 短回复（<20 字符）拿不到 text>20 的 0.10 → 满分只有 0.85 < 0.90
+            #   ② ChatGPT 输入框为空时**根本不渲染 send-button** → 满分只有 0.70
+            # 实测 prompt「只回答两个字：收到」因此卡到 15s 强制兜底才返回（conf=0.60）。
+            # 解法：**分母只算本站点真实存在的信号**，不存在的信号不稀释置信度；
+            # send / 文本长度改成**只加分不进分母**的佐证项。
+            reasons = []
+            limit = self._stability_limit(len(text), pol)
+            stable_ok = bool(stable_since and stable_ms >= limit)
+            if scfg["stop"]:
+                stop_gone = not await self._any_visible(page, scfg["stop"])
+            else:
+                # 只有 streaming hint 的站点：hint 从「有」变「无」即生成结束
+                stop_gone = saw_stream
+
+            core_max = w_stable + w_stop
+            core = (w_stable if stable_ok else 0.0) + (w_stop if stop_gone else 0.0)
+            conf = core / core_max if core_max else 0.0
+            if stable_ok:
+                reasons.append(f"text stable {stable_ms:.0f}ms>={limit}ms")
+            if w_stop and stop_gone:
+                reasons.append("stop disappeared" if scfg["stop"] else "streaming hint gone")
+            if w_send and await self._any_visible(page, scfg["send"]):
+                conf = min(1.0, conf + 0.10)
+                reasons.append("send visible")
+            if len(text) > 20:
+                conf = min(1.0, conf + w_text)
+                reasons.append("assistant text exists")
+
+            # E1.5 无信号站点的专用收尾（第 3 轮咨询 · qwen/deepseek/yuanbao 一致建议）
+            # 只给**完全没有 DOM 信号**的站点用。有 stop/send 的站点判据更准，
+            # 让它们继续走 E2 的评分路径，别在这里被 8s 提前截断。
+            if (not has_stop_send) and not saw_stream:
+                ns_ms = pol["no_signal_finish_ms"]
+                if stable_since and stable_ms >= ns_ms and len(text) >= 80:
+                    reasons.append(
+                        f"no-signal finish (stable {stable_ms:.0f}ms>={ns_ms}ms, "
+                        f"{len(text)}字符, 无任何 DOM 信号)"
+                    )
+                    self.last_reply_state = ReplyState(
+                        confidence=max(conf, 0.70), reason=reasons, finished=True,
+                    )
+                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                    return
+
+            # E1. 强制兜底：文本稳定达到 3 倍阈值（且至少 15s）就判完成，不再看评分。
+            # 归一化之后基本用不上，留着当最后一道保险（防 selector 全失效时挂死 300s）。
+            force_ms = max(limit * 3, 15000)
+            if stable_since and stable_ms >= force_ms:
+                reasons.append(f"force finish (stable {stable_ms:.0f}ms>={force_ms}ms)")
+                self.last_reply_state = ReplyState(
+                    confidence=conf, reason=reasons, finished=True,
+                )
+                # 打出来是为了现场可观测：误判（半截答案/假超时）时能一眼看出是哪条判据在起作用
+                print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                return
+
+            # E2. 达标 → grace + hash 二次校验
+            if conf >= pol["done_conf"]:
+                await asyncio.sleep(pol["grace_ms"] / 1000)
+                verify = await self._last_nonempty_text(page)
+                if self._norm_hash(verify) == self._norm_hash(text):
+                    # 【第 2 轮全员咨询 · qwen / deepseek 一致指出】
+                    # "文本 N 秒不变" 只说明**没在写了**，不说明**写完了**。
+                    # 真实事故：第 1 轮 qwen 的回复截断在 "| qwen | 应"、
+                    # 代码块没闭合，但 DOM 确实稳定了 —— 纯靠 stability 判据必然放行。
+                    # 所以 hash 相同之后还要再过一道结构完整性：
+                    # 代码块配对 / 括号平衡 / 表格行闭合 / 结尾是否半句。
+                    # 不完整就继续等（直到 force 兜底接管），而不是当成完成返回。
+                    sc_ok, sc_why = structural_complete(verify)
+                    if not sc_ok and stable_ms < force_ms:
+                        # 只提示一次，别每个 poll 刷一行
+                        if sc_why not in incomplete_noticed:
+                            incomplete_noticed.add(sc_why)
+                            print(f"[driver] {self.adapter.name} 疑似截断({sc_why})，"
+                                  f"stable {stable_ms:.0f}ms < force {force_ms}ms，继续等")
+                        # 【踩坑 2026-08-31】这里**绝不能重置 stable_since**。
+                        # 一重置，stable_ms 归零重算，`stable_ms < force_ms` 就永远成立，
+                        # E1 的强制兜底再也触发不了 —— 页面其实早就稳定了，
+                        # 却要一路干等到 timeout（300s）才抛超时。
+                        # 不重置，让 stable_ms 继续累积，到点由 E1 兜底放行。
+                        await asyncio.sleep(self.poll_ms / 1000)
+                        continue
+                    reasons.append(f"grace {pol['grace_ms']}ms hash unchanged")
+                    self.last_reply_state = ReplyState(
+                        confidence=conf, reason=reasons, finished=True,
+                    )
+                    # 打出来是为了现场可观测：误判（半截答案/假超时）时能一眼看出是哪条判据在起作用
+                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                    return
+                # grace 期间又变了（补 citation / 仍在生成）→ 重置计时继续等
+                last_text, stable_since = verify, time.time()
+                observe_since = None
+
+            # E3. 观察带（chatgpt 明确给的 0.70~0.90 区间）：
+            # 停在这里且 hash 一直不变达到 observe_grace_ms 也判完成——
+            # 防止"某个佐证信号在该站点上永远不出现"导致白等到 300s。
+            elif conf >= pol["observe_conf"]:
+                if observe_since is None:
+                    observe_since = time.time()
+                elif (time.time() - observe_since) * 1000 >= pol["observe_grace_ms"]:
+                    await asyncio.sleep(pol["grace_ms"] / 1000)
+                    verify = await self._last_nonempty_text(page)
+                    if self._norm_hash(verify) == self._norm_hash(text):
+                        # 同 E2：观察带放行前也要过结构完整性这一关
+                        sc_ok, sc_why = structural_complete(verify)
+                        if not sc_ok and stable_ms < force_ms:
+                            # 同 E2：**不重置 stable_since**，否则 force 兜底永远等不到。
+                            if sc_why not in incomplete_noticed:
+                                incomplete_noticed.add(sc_why)
+                                print(f"[driver] {self.adapter.name} 观察带疑似截断"
+                                      f"({sc_why})，继续等到 force {force_ms}ms")
+                            await asyncio.sleep(self.poll_ms / 1000)
+                            continue
+                        reasons.append(
+                            f"observe band {pol['observe_grace_ms']}ms hash unchanged"
+                        )
+                        self.last_reply_state = ReplyState(
+                            confidence=conf, reason=reasons, finished=True,
+                        )
+                        print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
                         return
-                else:
-                    stable_since = time.time()
-                    last_text = text
+                    last_text, stable_since = verify, time.time()
+                    observe_since = None
+            else:
+                observe_since = None
+
             await asyncio.sleep(self.poll_ms / 1000)
-        raise TimeoutError(f"[{self.adapter.name}] 等待回复超时({timeout}s)")
+        diag = await self._wait_diag(page, anchor_text)
+        raise TimeoutError(
+            f"[{self.adapter.name}] 等待回复超时({timeout}s)"
+            f"，末次评分={getattr(self, 'last_reply_state', None)}\n"
+            f"    现场：{diag}"
+        )
+
+    async def _wait_diag(self, page: Page, anchor_text: str = "") -> str:
+        """超时瞬间的现场快照。
+
+        【为什么需要 2026-08-31】qwen 出现过「第 0 次尝试 300s 超时、末次评分=None，
+        重试后 4.3s 就拿到 3920 字符」。旧报错只有一句"末次评分=None"，
+        既说不清是**选择器没命中**，还是**页面根本没生成**，只能靠重试碰运气。
+
+        超时是罕见的、代价极高（300s）的事件，多花 1 秒 dump 现场完全值得。
+        每一段都单独兜异常：诊断代码本身绝不能把真正的超时异常顶掉。
+        """
+        parts: list[str] = []
+        try:
+            parts.append(f"url={page.url[:90]}")
+        except Exception:
+            pass
+        try:
+            parts.append(f"title={(await page.title())[:40]}")
+        except Exception:
+            pass
+
+        # 每个 assistant 选择器各报一次命中数和末块预览 —— 这是定位"选择器失效"的关键
+        for sel in (self.adapter.assistant_selectors or [])[:3]:
+            try:
+                n = await page.locator(sel).count()
+                preview = ""
+                if n:
+                    raw = (await page.locator(sel).nth(n - 1).inner_text()) or ""
+                    preview = raw.strip()[:80].replace("\n", "\\n")
+                parts.append(f"[{sel}] n={n} last={preview!r}")
+            except Exception as e:
+                parts.append(f"[{sel}] 查询失败 {type(e).__name__}")
+
+        try:
+            parts.append(f"streaming={await self._streaming(page)}")
+        except Exception:
+            pass
+
+        if anchor_text:
+            parts.append(f"anchor={anchor_text.strip()[:60]!r}")
+
+        # body 开头：用来判断是否卡在登录页 / 错误页 / 空白页
+        try:
+            body = (await page.locator("body").inner_text(timeout=2000)) or ""
+            parts.append(f"body={body.strip()[:160].replace(chr(10), '|')!r}")
+        except Exception:
+            pass
+        return " ;; ".join(parts)
 
     # ---------- 抽取 ----------
     async def _extract(self, page: Page) -> str:

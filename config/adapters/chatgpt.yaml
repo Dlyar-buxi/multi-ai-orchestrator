@@ -3,6 +3,13 @@
 # 同时兼容 Firefox 140 Playwright UA（移动/兼容形态）和桌面版 ProseMirror。
 name: chatgpt
 group: private
+# 【第 3 轮全员咨询 · A 项 2026-08-31】角色隔离，只动路由层：
+#   ChatGPT 作为 manager，参与 P1 框架讨论 / P4 交叉评审 / P5 汇总，
+#   但**不再接 P3 的子任务执行**（decompose 的候选名单里不会出现它）。
+# 这是 5 家模型在第 2 轮一致确认的分工（分歧1 投票 5/5 投 B：
+#   "ChatGPT 作为唯一 manager，其他模型做 worker"）。
+# 注意：这只是**标记**，不是权限体系——yuanbao 明确提醒"别一上来建权限体系"。
+role: manager
 url: https://chatgpt.com/
 url_match: ["chatgpt.com"]
 # ChatGPT P1 建议：页面进入输入流程前，先等 composer 的 contenteditable/textarea 之一真的出现且 innerText 可写
@@ -32,6 +39,29 @@ send_key: Enter
 assistant_selectors:
   - "[data-message-author-role='assistant'] .markdown"
   - "[data-message-author-role='assistant']"
+# 回复结束判定策略（chatgpt 2026-08-31「判定」咨询）
+# stability_ms 不再一刀切 2500：长文本中途停 3~5s 很正常，按已生成长度分级。
+reply_policy:
+  stability:
+    short_chars: 2000
+    normal_chars: 8000
+    short_ms: 2500
+    normal_ms: 4000
+    long_ms: 7000
+  grace_ms: 1500                 # 判定完成后再等 1.5s，然后 hash 二次校验
+  confidence_threshold:
+    done: 0.90
+    observe: 0.70
+
+# 字典式写法（兼容旧的列表式）：stop = 停止按钮，send = 发送按钮，
+# generating 未显式配置时默认取 stop（"Stop 可见" == 正在生成）。
 streaming_hints:
-  - "button[aria-label='停止']"
-  - "button[aria-label='Stop generating']"
+  stop_selectors:
+    - "button[aria-label='停止']"
+    - "button[aria-label='Stop generating']"
+    - "button[aria-label*='Stop']"
+    - "button[data-testid='stop-button']"
+  send_selectors:
+    - "button[data-testid='send-button']"
+    - "button[aria-label='Send prompt']"
+    - "button[aria-label='发送']"

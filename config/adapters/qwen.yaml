@@ -14,4 +14,12 @@ send_key: Enter                       # 实测 Enter = 发送（已发 hi 收到
 assistant_selectors:
   - '[class*="message-select-wrapper-answer"]'   # 实测：800x74 text=收到 稳定前缀
   - '[class*="text-assistant-text"]'             # 最内层文字块兜底
-streaming_hints: []
+# 2026-08-31 用 state/calib_streaming.py 实测抓到：生成中底部出现 aria-label='停止回答' 的按钮。
+# 之前这里是空的 → 没有生成态信号 → 只能靠文本稳定判完成 → 长回复中途停顿 2.5s 就被截断
+# （第 1 轮全员咨询 qwen 只回 1394 字符、断在表格中间，就是这么来的）。
+streaming_hints:
+  stop_selectors:
+    - "button[aria-label='停止回答']"
+    - "button[aria-label='Stop']"
+  send_selectors:
+    - "button[class*='send']"

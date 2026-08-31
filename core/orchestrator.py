@@ -7,6 +7,7 @@ from agents.registry import Registry
 from browser.driver import WebAgentDriver
 from browser.pool import BrowserPool
 from core.aggregator import summarize
+from core.concurrency import group_concurrent
 from core.models import Reply, SessionLog
 from core.pipeline import PipelineEngine
 from local_llm.cloud_client import CloudClient
@@ -59,15 +60,33 @@ class Orchestrator:
         return r
 
     async def broadcast(self, prompt: str, names: list[str] | None = None) -> dict[str, Reply]:
-        """同一问题并发发给多个网页模型（每个站点各一个标签页，互不干扰）"""
+        """同一问题发给多个网页模型 —— **组内串行、组间并行**。
+
+        【重大修复 2026-08-31】这里原来是 `asyncio.gather` 全并发，注释还写着
+        "每个站点各一个标签页，互不干扰"——**这句话是错的**。同组站点共用
+        同一个 BrowserContext，Playwright 在那个 context 里是单线程的，
+        多个标签页的 DOM 操作会互相踩。
+
+        后果：每一轮全员咨询，normal 组的 qwen / yuanbao / chatglm / doubao 都会
+        在第 0 次尝试集体报「未找到元素，候选选择器全部失效」，而用串行探针
+        逐个查时 5 个站点的输入框**全都在**、登录态**全正常**。
+        误导性极强，排查时一度以为是 selector 过期或掉登录。
+
+        现在改用与 pipeline 完全相同的分桶调度（core/concurrency.group_concurrent）。
+        """
         names = names or self.registry.names()
-        replies = await asyncio.gather(
-            *(self.ask_one(n, prompt) for n in names), return_exceptions=True
+        replies = await group_concurrent(
+            names,
+            group_of=lambda n: self.registry.get(n).group,
+            worker=lambda n: self.ask_one(n, prompt),
+            max_parallel=2,
         )
         out = {}
-        for n, r in zip(names, replies):
+        for n in names:
+            r = replies.get(n)
             out[n] = r if isinstance(r, Reply) else Reply(
-                agent=n, prompt=prompt, ok=False, error=str(r)
+                agent=n, prompt=prompt, ok=False,
+                error=str(r) if r is not None else "分组整体失败，未返回结果",
             )
         return out
 

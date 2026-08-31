@@ -173,14 +173,27 @@ async def cmd_broadcast(args):
     orch = build_orchestrator(settings)
     await orch.pool.start()
     try:
-        replies = await orch.broadcast(args.prompt, args.to)
-        show_replies(replies)
-        md = f"# 广播任务\n\n{args.prompt}\n\n"
+        prompt = args.prompt
+        if getattr(args, "prompt_file", None):
+            with open(args.prompt_file, encoding="utf-8") as f:
+                prompt = f.read()
+        if not prompt or not prompt.strip():
+            raise SystemExit("broadcast 需要 prompt 或 --prompt-file")
+        replies = await orch.broadcast(prompt, args.to)
+        if getattr(args, "raw", False):
+            # 长回复（架构方案动辄上万字）在 90 字符宽的 Rich 面板里会被折成乱码，
+            # 只打摘要，全文落盘。参见 ISSUES.md「Rich Panel 窄终端截断」。
+            for n, r in replies.items():
+                status = f"ok={r.ok} {len(r.text)}字符 {r.elapsed}s" if r.ok else f"失败: {r.error}"
+                console.print(f"[bold]{n}[/] {status}")
+        else:
+            show_replies(replies)
+        md = f"# 广播任务\n\n{prompt}\n\n"
         md += "\n\n".join(
             f"## {n}\n\n{r.text if r.ok else f'失败: {r.error}'}"
             for n, r in replies.items()
         )
-        path = save_output(f"broadcast_{args.prompt[:12]}", md)
+        path = save_output(f"broadcast_{prompt[:12]}", md)
         console.print(f"已保存: {path}")
     finally:
         await orch.pool.stop()
@@ -436,8 +449,10 @@ def main():
     s.set_defaults(fn=cmd_ask)
 
     s = sub.add_parser("broadcast", help="广播给多个站点")
-    s.add_argument("prompt")
+    s.add_argument("prompt", nargs="?", default="")
     s.add_argument("--to", nargs="*", help="站点名列表，缺省为全部")
+    s.add_argument("--prompt-file", help="从文件读 prompt（UTF-8），绕过 Windows 控制台 GBK 乱码；与 prompt 二选一")
+    s.add_argument("--raw", action="store_true", help="回复落盘不经过 Rich 面板（长回复在窄终端会被折成乱码）")
     s.set_defaults(fn=cmd_broadcast)
 
     s = sub.add_parser("debate", help="两个站点交叉辩论")

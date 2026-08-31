@@ -87,6 +87,14 @@ class BrowserPool:
         self.group_pids: dict[str, int | None] = {}
         # group → driver 最近活动时间（HealthMonitor 活动期禁 revive，防误杀在途请求）
         self._last_activity: dict[str, float] = {}
+        # group → 正在等待回复的 agent 集合（**连坐保护**用，见 revive_group）
+        # 【事故 2026-08-31】doubao 一家发送失败 → revive_group(normal) → 第②步
+        # close context，把同组 qwen / yuanbao / chatglm 的页面全部关掉，
+        # 三家在 70.2s 同时 TargetClosedError。一个站点失败拖垮三个。
+        # 这正是模型们反复警告的「共享 Profile = 共享故障域」。
+        self._busy: dict[str, set[str]] = {}
+        # group → agent → Page。reload 时要靠它认出"这一页是谁的"
+        self._busy_pages: dict[str, dict[str, Page]] = {}
         # ChatGPT 建议：CF 挑战后整组冷却（GROUP_CF_BLOCKED），不再无限等待撞评分
         self._cf_blocked_until: dict[str, float] = {}
         self._sessions = self._load_state()
@@ -305,6 +313,31 @@ class BrowserPool:
     def group_busy(self, group: str, window: float = 150.0) -> bool:
         return time.time() - self._last_activity.get(group, 0) < window
 
+    # ---------- 连坐保护：记录"谁正在等回复" ----------
+
+    def mark_busy(self, group: str, agent: str, page: Page | None = None) -> None:
+        """driver 开始等回复时登记。revive 靠它判断会不会连坐别的站点。"""
+        self._busy.setdefault(group, set()).add(agent)
+        if page is not None:
+            self._busy_pages.setdefault(group, {})[agent] = page
+        self.note_activity(group)
+
+    def mark_idle(self, group: str, agent: str) -> None:
+        """driver 结束（成功/失败/异常都走这里）时注销。"""
+        self._busy.get(group, set()).discard(agent)
+        self._busy_pages.get(group, {}).pop(agent, None)
+
+    def busy_others(self, group: str, agent: str) -> list[str]:
+        """除 agent 自己以外，本组还有谁在等回复。"""
+        return sorted(self._busy.get(group, set()) - {agent})
+
+    def _page_busy(self, page: Page, group: str, culprit: str) -> bool:
+        """这一页是不是「除 culprit 之外某个正在等回复的 agent」的？"""
+        for agent, p in self._busy_pages.get(group, {}).items():
+            if agent != culprit and p is page:
+                return True
+        return False
+
     def _take_blank_page(self, ctx: BrowserContext) -> Page | None:
         """取一个现成的 about:blank 页复用。
         之前每次 new_page 都会让窗口多一个空白 New Tab（初始页永远留着没人用），
@@ -315,7 +348,9 @@ class BrowserPool:
                 return p
         return None
 
-    async def revive_group(self, name: str, escalate: bool = False):
+    async def revive_group(self, name: str, escalate: bool = False,
+                           culprit: str | None = None, only_page=None,
+                           force: bool = False) -> bool:
         """ChatGPT P0 建议：重启不是 retry，而是升级状态机
         步骤（每步失败进入下一步）：
           ① try reload 每个已打开 page（轻量）
@@ -323,30 +358,72 @@ class BrowserPool:
           ③ profile_rollback：把当前 active 归档，从 backup.zip 恢复或新建（重量，需要 cookie 重新注入由调用方处理）
           ④ force_clean：taskkill 残留进程（Win 下用 os.kill/taskkill 兜底）
         escalate=True 直接从 ② 开始（被 HealthMonitor 触发）。
+
+        参数：
+          culprit   —— 谁触发了这次 revive。用于连坐判断。
+          only_page —— 只 reload 这一页（其他人的页面碰都别碰）。
+          force     —— **无视连坐保护**强制执行。只有 HealthMonitor 该用它。
+
+        返回：是否真的执行了重启（False = 因连坐保护主动放弃）。
+
+        关于 force 与 escalate 的区别（2026-08-31 第二次事故后才想清楚）：
+          escalate 只是"从第几步开始"的状态机档位，driver 重试到 attempt>=3 就会置 True，
+          它**不代表整组坏了**，只代表这一家自己没救回来。
+          拿 escalate 当"可以连坐"的通行证是错的——实测 doubao 重试到第三次就把
+          qwen/yuanbao/chatglm 三家一起干掉了（86s 同时 TargetClosedError）。
+          只有 HealthMonitor 连续探针失败（整组确实无响应）才配 force=True。
         """
-        print(f"[pool] revive_group({name}) escalate={escalate}")
+        print(f"[pool] revive_group({name}) escalate={escalate}"
+              + (f" culprit={culprit}" if culprit else ""))
         self._clean_stop = False  # 异常路径禁止覆盖 backup.zip
 
         ctx = self.contexts.get(name)
         if ctx is not None and not escalate:
-            # ① 轻量：reload 已开 tab
+            # ① 轻量：reload 已开 tab。
+            # 【踩坑 2026-08-31】原来无差别 reload **所有**页面，等于把同组其他站点
+            # 正在生成的回复一起刷掉。改为：给了 only_page 就只刷那一页；
+            # 没给就跳过所有「正在等回复」的页面。
             try:
-                for p in list(ctx.pages):
+                pages = [only_page] if only_page is not None else list(ctx.pages)
+                reloaded = 0
+                for p in pages:
+                    if p is None or p.is_closed():
+                        continue
+                    if culprit is not None and only_page is None and self._page_busy(p, name, culprit):
+                        continue
                     try:
-                        if not p.is_closed():
-                            await p.reload(timeout=15000)
+                        await p.reload(timeout=15000)
+                        reloaded += 1
                     except Exception:
                         pass
                 # reload 后做一次健康探针：evaluate title
-                if ctx.pages:
+                probe_target = only_page if only_page is not None else (
+                    ctx.pages[0] if ctx.pages else None)
+                if probe_target is not None and not probe_target.is_closed():
                     try:
-                        await ctx.pages[0].evaluate("() => document.title", timeout=5000)
-                        print(f"[pool] revive({name}) step① reload OK")
-                        return
+                        await probe_target.evaluate("() => document.title", timeout=5000)
+                        print(f"[pool] revive({name}) step① reload OK（{reloaded} 页）")
+                        return True
                     except Exception:
                         pass
             except Exception:
                 pass
+
+        # ② 中量：关掉 context 再启动新的。**这一步会连坐全组**，必须先查。
+        others = self.busy_others(name, culprit) if culprit else []
+        if others and not force:
+            print(f"[pool] revive({name}) **放弃整组重启**：{', '.join(others)} 正在等回复，"
+                  f"关 context 会把他们一起干掉（2026-08-31 事故：doubao 一家失败"
+                  f"拖垮 qwen/yuanbao/chatglm 三家）。本次只做单页自救。")
+            # 单页自救：把 culprit 自己的页面 reload 一次就收工。
+            # 整组真坏了的话，HealthMonitor 会在所有人都空闲后（note_activity 窗口过期）
+            # 用 force=True 重来，不会漏掉。
+            if only_page is not None and not only_page.is_closed():
+                try:
+                    await only_page.reload(timeout=15000)
+                except Exception:
+                    pass
+            return False
 
         # ② 中量：关掉 context 再启动新的（profile 目录仍用当前 active）
         old = self.contexts.pop(name, None)
@@ -472,6 +549,34 @@ class BrowserPool:
         self._cf_blocked_until[group] = time.time() + CF_COOLDOWN_SEC
         print(f"[pool] CF 等待超时(600s)：组 {group} 进入 15 分钟冷却（GROUP_CF_BLOCKED）")
 
+    # 没有 ready_function 的站点用这个兜底：页面得真的渲染出东西（有输入框，或有实质正文）
+    _GENERIC_READY_JS = """() => {
+      if (!document.body) return false;
+      const hasInput = !!document.querySelector(
+        "textarea, input[type='text'], div[contenteditable='true'], .ql-editor, div[role='textbox']"
+      );
+      const txt = (document.body.innerText || '').trim();
+      return hasInput || txt.length > 50;
+    }"""
+
+    async def _page_ready(self, page: Page, adapter: Adapter, timeout: float = 6.0) -> bool:
+        """页面是否**真的可用**，而不只是 URL 对得上。"""
+        rf = adapter.__dict__.get("ready_function")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if page.is_closed():
+                    return False
+                if rf:
+                    if await page.evaluate(rf):
+                        return True
+                elif await page.evaluate(self._GENERIC_READY_JS):
+                    return True
+            except Exception:
+                pass
+            await asyncio.sleep(0.8)
+        return False
+
     async def ensure_page(self, adapter: Adapter) -> Page:
         # CF 冷却检查：冷却期内快速失败（GroupBlocked），driver 不做无谓重试
         until = self._cf_blocked_until.get(adapter.group, 0)
@@ -481,7 +586,22 @@ class BrowserPool:
             )
         page = self.find_page(adapter)
         if page is not None and "about:blank" not in (page.url or ""):
-            return page
+            # 【2026-08-31 修】Firefox 会话恢复的标签页是**懒加载**的：URL 与适配器匹配，
+            # 但 DOM 可能还是空的（要点开才真正加载）。直接返回会让 driver._locate 白等 20s
+            # 然后报"未找到元素"——全员咨询第 1/2 轮 6~7 个站点在第 0 次尝试集体失败、
+            # revive 后又集体恢复，就是这个原因（revive 会强制 goto，页面才真正加载）。
+            if await self._page_ready(page, adapter):
+                return page
+            try:
+                await page.goto(page.url or adapter.url, timeout=self.nav_timeout)
+                await asyncio.sleep(2.0)
+                await self._check_cf(page)
+            except CloudflareChallenge:
+                raise
+            except Exception:
+                pass
+            if await self._page_ready(page, adapter):
+                return page
         ctx = self.context_for(adapter)
         resume = self.remembered_session(adapter)
         new_page = False

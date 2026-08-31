@@ -13,4 +13,12 @@ send_key: Enter
 assistant_selectors:
   - "[class*='agent-chat__bubble__content']"
   - "[class*='hyc-content']"
-streaming_hints: []
+# 2026-08-31 calib_streaming 实测：生成中按钮变成
+#   <DIV aria-label="Stop Answering" class="SendButton_sendButton__g3Lcb SendButton_sendStop__Qj6Ko">
+# 之前是空的 → 无生成态信号 → 第 1 轮全员咨询 yuanbao 只回 4 个字符还报 ok=True（假成功）。
+streaming_hints:
+  stop_selectors:
+    - "[aria-label='Stop Answering']"
+    - "div[class*='SendButton_sendStop']"
+  send_selectors:
+    - "button[class*='send']"

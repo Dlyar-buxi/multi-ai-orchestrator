@@ -177,7 +177,10 @@ class HealthMonitor:
                         continue
                     last_revive[group] = time.time()
                     try:
-                        await self.pool.revive_group(group, escalate=True)
+                        # force=True：HealthMonitor 连续探针失败 = 整组确实无响应，
+                        # 这是**唯一**有资格无视连坐保护的调用方。
+                        # （driver 的 escalate 只代表"这一家自己没救回来"，不许连坐。）
+                        await self.pool.revive_group(group, escalate=True, force=True)
                     except Exception as e:
                         print(f"[guard] group={group} 复活失败: {type(e).__name__}: {e}")
 

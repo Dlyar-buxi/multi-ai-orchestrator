@@ -1,4 +1,8 @@
 name: kimi
+# 2026-08-31 用户指示跳过。原因：发送链路坏了（write-read-back + 发送确认 3 次重试全未通过），
+# 且超时 222~502s 拖垮整组。修好 send_selectors 之前不参与任何编排。
+# 恢复方法：把下面这行改成 true（或删掉）。
+enabled: false
 group: normal
 url: https://www.kimi.com/
 url_match: ["kimi.com", "kimi.moonshot.cn"]
@@ -11,8 +15,23 @@ send_selectors:
   - "button.send-button"
 send_key: Enter
 assistant_selectors:
-  - "[class*='segment-content'] .paragraph"   # 实测: 回复段落容器
-  - ".paragraph"
-  - "[class*='markdown']"
+  # 2026-08-31 实测（calib_general.py dump，按文本长度排序）：
+  #   .markdown-container:not(.toolcall-content-text)  -> 正式回复(排除思考/工具调用),11231 字符
+  #   div.segment.segment-assistant                    -> 整段(含思考过程),16530 字符(兜底)
+  #   [class*='segment-content'] .paragraph            -> 单段(旧选择器,会误抽到追问小卡片,98 字符)
+  # 关键：kimi 页面里 .paragraph 同时被"追问推荐"小卡片用，必须用 :not 排除思考容器。
+  - ".markdown-container:not(.toolcall-content-text)"
+  - "div.segment.segment-assistant"
+  - "[class*='segment-content'] .paragraph"
+# 2026-08-31 calib_streaming 实测：生成中的元素是
+#   <DIV class="send-button-container disabled stop">  —— **没有** stop-button 这个 class。
+# 旧配置 `.stop-button` 永远匹配不上 → _streaming() 恒 False → saw_stream 恒 False
+# → 结束判定退化成"只剩文本稳定" → 第 1 轮全员咨询 kimi 直接 300s 超时（502.7s 后 TargetClosed）。
 streaming_hints:
-  - ".stop-button"
+  stop_selectors:
+    - "div.send-button-container.stop"
+    - ".send-button-container.stop"
+    - "div[class*='stop']"
+  send_selectors:
+    - "button.send-button:not(.disabled)"
+    - "div.send-button-container:not(.disabled)"

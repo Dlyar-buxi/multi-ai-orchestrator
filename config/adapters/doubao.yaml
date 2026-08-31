@@ -14,4 +14,16 @@ assistant_selectors:
   - "div[class*='message-list'] div[class*='content-']"   # 实测: hash class 但前缀稳定
   - "[class*='receive_message']"
 streaming_hints:
-  - ".stop-button"
+  - ".stop-button"          # 实测从未命中过，见下方 reply_policy 注释
+
+# 【2026-08-31】doubao 是唯一一个 stop/send 选择器都为空的站点：
+# streaming_hints 用的是旧列表式写法 → 归一化后 {generating: [".stop-button"], stop: [], send: []}
+# 而 .stop-button 实测从未命中，saw_stream 恒为 False，
+# 于是归一化置信度最高只有 0.35/0.85 + 0.05 = 0.46，永远够不着 0.90 的 done 阈值，
+# 每次都要靠 15s 的 force finish 收尾（实测 stable 15316~15589ms）。
+# 第 3 轮全员咨询 qwen / deepseek / yuanbao 三家一致建议：
+#   "别指望 selector，把长度增量停滞做成主判据，按站点配置化"。
+# 所以这里显式给出无信号收尾阈值。等 probe_stopbtn.py 找到真正的停止按钮后，
+# 再把 streaming_hints 改成字典式补上 stop/send，这条就可以调回更大值。
+reply_policy:
+  no_signal_finish_ms: 8000

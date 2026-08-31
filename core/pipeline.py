@@ -18,10 +18,14 @@ import os
 import re
 import time
 from dataclasses import dataclass, field, asdict
+from types import SimpleNamespace
 
 from agents.registry import Registry, Adapter
 from browser.pool import BrowserPool
+from core.blackboard import Blackboard, SchemaError, summarize_deliverable
+from core.concurrency import group_concurrent
 from core.models import Reply, SessionLog
+from core.reply_validator import human_reason, validate_reply
 from local_llm.cloud_client import CloudClient
 from local_llm.ollama_client import OllamaClient
 
@@ -51,6 +55,35 @@ KICKOFF_PROMPT = """你是项目架构师。我们有多个AI共同完成项目�
 
 
 DECOMPOSE_PROMPT = """你是项目经理。根据完整需求和当前统一框架, 分解成若干子任务并指派给最合适的AI助手。
+可用助手(按专业方向给你参考):
+{ref}
+
+只输出 JSON 数组, 每项格式: {{"subtask": "<一句话任务名>", "assignee": "<助手名>", "deliverable": "<具体交付物说明>", "background_note": "<给该助手的特别提醒,可空>"}}
+不要输出其他文字。
+
+项目需求原文:
+{requirement}
+
+当前统一框架 v{fv}:
+{framework}"""
+
+
+# ------------------------------------------------------------------ C 项 · 影子模式（决策权迁移前的并行验证）
+#
+# 【第 3 轮全员咨询 · C 项 · 2026-08-31】
+# 5 家在第 2 轮一致要求 C「最后做」，qwen 进一步要求「先跑 3 个周期并行验证再切换」。
+# 第 3 轮 qwen / doubao / yuanbao 三家给的可行做法一致：
+#   "**影子分解 + 结构比对（不执行）**——ChatGPT manager 也跑一遍分解，
+#    写入 state/shadow_decompose.json 但不注入 P3、不影响流水线，
+#    纯 Python 算结构相似度，连续 3 周期一致后再切换决策权。"
+# chatgpt 给的比对维度：task_count / dependency_valid / missing_task_count / owner_conflict_count。
+#
+# 关键：**只记录、不切换**。本框架当前真实决策权仍归 Ollama（self.coord），
+# 这里只是让 ChatGPT manager 在同一份需求上平行做一遍分解，留档供离线比对。
+# 真切换决策权是另一回事（要替换 self.coord），那一步只在影子达标后才做。
+SHADOW_PROMPT = """你是项目经理（manager）。现在走**影子模式**：同一份需求和框架，
+请你独立做一遍任务分解——目的只是和当前协调员的实际分解做结构比对，你的结果**不会被执行**。
+
 可用助手(按专业方向给你参考):
 {ref}
 
@@ -110,6 +143,45 @@ X分: <一句话理由>
 
 ## 发现的问题(编号列出,每条单独列出)
 1. <问题主体是哪两个模块/哪份交付物> → <具体冲突/缺漏/风险描述> → <建议修复方向>
+2. ...
+
+## 我自己交付物的修正承诺(如果你发现你自己的产出需要改,也写在这里)
+- ...
+
+没发现的地方写"暂无"。不要改动别人的交付物,只给评审意见。直接输出Markdown。"""
+
+# 黑板版评审提示（2026-08-31 全员两轮咨询落地）：不再把 n 份全文塞给每个评审者。
+# 原实现 d_block = 全部交付物全文 → O(n²) token，且模型看到他人全文后产生锚定效应、
+# 结论趋同、丧失独立判断（chatgpt / deepseek / qwen 在第 1 轮一致指出）。
+# 改为：结构化黑板（全局状态）+ 全部摘要 + 轮转分到的 {k} 份全文。
+REVIEW_PROMPT_BB = """你是{who}。现在是项目全体讨论会环节。
+-请作为【交叉评审者】给出独立评审意见。评审只针对:
+  1)交付物之间的冲突/矛盾  2)接口约定不匹配/缺失  3)重大遗漏/偏离统一框架  4)潜在风险
+-不要做"我觉得写得不错"这类无意义的客套话。
+-**重要**: 为控制篇幅, 你手上只有轮转分到的 {k} 份**全文**; 其余交付物请看下方黑板摘要。
+  摘要看不出问题就不要臆测; 需要看全文才能判断的, 在问题里写"建议调阅<站点>全文"。
+
+■ 项目需求
+{requirement}
+
+■ 统一框架 v{fv}
+{framework}
+
+■ 共享黑板(全局状态: 任务/未决问题/已定决策 — 所有 AI 看到的是同一份)
+{blackboard}
+
+■ 全体交付物摘要
+{briefs}
+
+■ 你分到的全文(负责精读这几份)
+{deliverables}
+
+输出格式(严格按此结构):
+## 总体打分(1~10)
+X分: <一句话理由>
+
+## 发现的问题(编号列出,每条单独列出)
+1. <问题主体是哪两个模块/哪份交付物> → <具体冲突/缺漏/风险描述> → <建议修复方向> → <建议由谁修(填站点名)>
 2. ...
 
 ## 我自己交付物的修正承诺(如果你发现你自己的产出需要改,也写在这里)
@@ -238,6 +310,61 @@ class PipelineEngine:
         self.max_rounds = pl.get("max_rounds", 3)         # 最大讨论会循环轮次
         self.converge_under = pl.get("converge_under", 2) # 问题数<=此值即收敛
         self.progress_cb = pl.get("progress_cb")          # 可选回调 fn(stage, payload)
+        # 共享黑板（全员两轮咨询 ROI 排第 1）。use_blackboard=False 可整体回退到旧的全量广播。
+        self.use_blackboard = bool(pl.get("use_blackboard", True))
+        self.review_full_texts = int(pl.get("review_full_texts", 2))
+        self.bb_max_summary = int(pl.get("blackboard_summary_chars", 200))
+        self.blackboard: Blackboard | None = None         # run() 里按 project_dir 初始化
+        # 假成功校验（第 2 轮全员咨询，5 家一致排实施清单第一）
+        self.guard_enabled = bool(pl.get("guard_enabled", True))
+        self.guard_retry = int(pl.get("guard_retry", 1))   # doubao: 最多 2 次重试 = 首问 + 1 重问
+        self.guard_min_chars = int(pl.get("guard_min_chars", 0)) or None
+        self._round_idx = 0        # 当前讨论会轮次，黑板写入时用作 issue 的轮次戳
+
+    # ---------- 假成功校验（Fake-Success Guard） ----------
+
+    async def _ask_guarded(self, who: str, prompt: str) -> tuple[Reply, str]:
+        """发一次问 + 内容有效性校验；不通过就**把判定原因告诉模型**并重问。
+
+        为什么必须做（第 2 轮全员咨询，chatgpt / doubao / deepseek / qwen 一致排第一）：
+          驱动层只能证明"发送成功 + 页面稳定"，证明不了"内容完整"。第 1 轮咨询里
+          yuanbao 返回 ok=True 但正文 4 个字符、doubao 截断在半句，这些垃圾一路
+          流进 P4 评审和黑板，污染所有其他 agent 的判断。
+          chatgpt 原话："降级链和假成功校验应放在黑板改造之前，否则错误回复可能
+          进入共享状态，污染后续所有 agent。"
+
+        返回 (reply, reason)：reason 为空串表示通过，否则是最后一次判定的原因码。
+        """
+        if not self.guard_enabled:
+            return await self.orch.ask_one(who, prompt), ""
+
+        last = await self.orch.ask_one(who, prompt)
+        if not last.ok:
+            return last, ""          # 真失败（登录过期/超时/Cloudflare）不走内容校验
+        ok, why = validate_reply(last.text, min_chars=self.guard_min_chars)
+
+        for attempt in range(self.guard_retry):
+            if ok:
+                break
+            print(f"[guard] {who} 回复被判无效（{why} = {human_reason(why)}），"
+                  f"重问 {attempt + 1}/{self.guard_retry}")
+            retry_prompt = (
+                prompt + "\n\n---\n【系统提示】你上一条回复未被采纳。"
+                f"机器判定原因：{human_reason(why)}（判据码 {why}）。\n"
+                "请**重新完整输出**整份交付物，特别注意：\n"
+                "1. 一次性输出全部内容，不要分多条、不要中途停止；\n"
+                "2. 用到代码块时务必写完整并以 ``` 闭合；\n"
+                "3. 用到表格时每一行都要写完整（含右侧竖线）；\n"
+                "4. 结尾给出明确结论，不要停在半句或冒号上。"
+            )
+            last = await self.orch.ask_one(who, retry_prompt)
+            if not last.ok:
+                break
+            ok, why = validate_reply(last.text, min_chars=self.guard_min_chars)
+
+        if ok and why == "ok":
+            why = ""
+        return last, ("" if ok else why)
 
     # ---------- 工具: 并发模型 ----------
 
@@ -247,27 +374,40 @@ class PipelineEngine:
         为什么不 asyncio.gather 全并发? 同一 BrowserContext 下Playwright是单线程的,
         gather(同一实例的多个标签页) 实际上还是轮询切, 而且更容易被 DOM 状态互相踩。
         只有组间(normal vs private)是两个独立 Firefox 进程, 真正并行。
+
+        实现已抽到 core/concurrency.group_concurrent —— orchestrator.broadcast
+        曾经自己写了一份全并发版本，结果全员咨询每轮都大面积"未找到元素"。
+        这条规则现在只有一处实现，两处共用。
         """
-        buckets: dict[str, list[str]] = {}
-        for n in names:
-            g = self.registry.get(n).group
-            buckets.setdefault(g, []).append(n)
+        return await group_concurrent(
+            names,
+            group_of=lambda n: self.registry.get(n).group,
+            worker=worker,
+            max_parallel=2,          # ChatGPT 第二轮建议：Semaphore(2)，防 CPU/IO/Websocket 峰值
+        )
 
-        # ChatGPT 第二轮建议：组级并发限流 Semaphore(2)，防 CPU/IO/Websocket 峰值
-        sem = asyncio.Semaphore(2)
+    def _workers(self, names: list[str]) -> list[str]:
+        """从名单里剔除 manager，只留可接执行任务的 worker。
 
-        async def bucket_worker(group_name: str, group_names: list[str]):
-            async with sem:
-                out = {}
-                for n in group_names:
-                    out[n] = await worker(n)
-                return group_name, out
+        【第 3 轮全员咨询 · A 项 2026-08-31】角色隔离只做这一层过滤，不建权限体系。
+        manager 仍然参与 P1 框架讨论、P4 交叉评审、P5 汇总——评审本来就是它的职责，
+        把它排除在评审外反而损失了最强的评审能力。
 
-        results = await asyncio.gather(*(bucket_worker(g, ns) for g, ns in buckets.items()))
-        merged = {}
-        for _, bucket_out in results:
-            merged.update(bucket_out)
-        return merged
+        两个防御性细节：
+          * `registry.role_of()` 对不存在的名字返回 "worker"，避免站点被临时禁用时
+            这里抛 KeyError 把整条流水线打断；
+          * 全被过滤光时**退回原名单**，宁可角色隔离失效，也不能出现"没人干活"。
+            宁可降级也不要中断，这条和降级链是同一个原则。
+        """
+        try:
+            workers = [n for n in names
+                       if getattr(self.registry, "role_of", lambda x: "worker")(n) != "manager"]
+        except Exception:
+            return list(names)
+        if not workers:
+            print(f"[role] 名单 {names} 过滤后没有 worker，本次放弃角色隔离（宁可降级也不中断）")
+            return list(names)
+        return workers
 
     def _progress(self, stage: str, payload: dict):
         if self.progress_cb:
@@ -309,11 +449,19 @@ class PipelineEngine:
     # ---------- P2 Decompose ----------
 
     async def decompose(self, requirement: str, framework: str, framework_v: int, names: list[str]) -> list[Subtask]:
+        # A 项角色隔离：给协调员的**可指派名单**里不出现 manager。
+        # 这是最省事也最有效的一刀——协调员只会按它看到的名单派活，
+        # 从源头就不会把子任务分给 ChatGPT。比事后再矫正更干净。
+        worker_names = self._workers(names)
         ref_lines = []
-        for n in names:
+        for n in worker_names:
             ref_lines.append(f"- {n} ({self.registry.get(n).info or '综合'})")
         ref = "\n".join(ref_lines)
-        self._progress("decompose", {"__short__": f"协调员分解子任务(指派给{len(names)}模型)"})
+        skipped = [n for n in names if n not in worker_names]
+        short = f"协调员分解子任务(指派给{len(worker_names)}个worker"
+        if skipped:
+            short += f", manager {','.join(skipped)} 不接执行任务"
+        self._progress("decompose", {"__short__": short + ")"})
 
         raw = await self.coord.chat(
             DECOMPOSE_PROMPT.format(ref=ref, requirement=requirement,
@@ -330,18 +478,28 @@ class PipelineEngine:
                     deliverable=str(item.get("deliverable", "")).strip(),
                     background_note=str(item.get("background_note", "")).strip(),
                 ))
-            # 指派矫正: 不在names里的指派→拉回可用模型
+            # 指派矫正。两种情况都要处理：
+            #   ① 指派了名单外的人（协调员幻觉出站点名，实测发生过）
+            #   ② 指派给了 manager —— 即使上面已经把 manager 从候选名单里剔除了，
+            #      协调员仍可能坚持写它（比如 JSON 里手滑、或它自己知道 ChatGPT 是谁）。
+            #      **改派而不是丢弃**：丢掉一个子任务比派错人严重得多，
+            #      前者会让这个模块直接没有产出。
             for t in tasks:
-                if t.assignee not in names:
-                    t.assignee = names[0]
+                if t.assignee not in worker_names:
+                    old = t.assignee
+                    t.assignee = worker_names[0]
+                    if old in names:
+                        print(f"[role] 子任务原指派给 manager「{old}」，已改派给 worker「{t.assignee}」")
+                    else:
+                        print(f"[role] 子任务原指派给未知站点「{old}」，已改派给「{t.assignee}」")
             # 至少保证一个子任务
             if not tasks:
-                tasks.append(Subtask("整体设计", names[0], "输出完整方案文档", ""))
+                tasks.append(Subtask("整体设计", worker_names[0], "输出完整方案文档", ""))
             return tasks
         except (ValueError, json.JSONDecodeError, IndexError):
-            # 兜底: 每个模型一份"出方案"子任务
+            # 兜底: 每个 worker 一份"出方案"子任务（同样不含 manager）
             return [Subtask(f"方案({n})", n, f"从你的专业视角给出完整方案: {requirement}", "")
-                    for n in names]
+                    for n in worker_names]
 
     # ---------- P3 Produce (带 4 段式 prompt) ----------
 
@@ -380,12 +538,33 @@ class PipelineEngine:
                     others=other_by_agent[who], subtask=t.subtask,
                     deliverable=t.deliverable, note=t.background_note or "无",
                 )
-            return await self.orch.ask_one(who, prompt)
+            return await self._ask_guarded(who, prompt)
 
         replies = await self._group_concurrent(names, _worker)
-        out = {}
-        for who, r in replies.items():
-            out[who] = r.text if r.ok else f"(失败 {r.error})"
+        out: dict[str, str] = {}
+        bad: list[SimpleNamespace] = []
+        for who, (r, why) in replies.items():
+            if not r.ok:
+                out[who] = f"(失败 {r.error})"
+                continue
+            out[who] = r.text
+            if why:
+                # 重问仍然无效 —— 不能假装成功，要变成黑板上一条**有 owner 的** issue
+                bad.append(SimpleNamespace(
+                    id=f"GUARD-{who.upper()}-R{self._round_idx}",
+                    summary=f"{who} 的交付物未通过有效性校验（{human_reason(why)}）",
+                    description=f"判据码 {why}，实际 {len(r.text or '')} 字符。"
+                                f"已带原因重问 {self.guard_retry} 次仍不达标。"
+                                f"该交付物**不可作为评审依据**。",
+                    fix_by=who, action="重新完整输出交付物",
+                    severity="high",
+                ))
+        if bad and self.blackboard is not None:
+            async with self.blackboard.locked("pipeline.produce"):
+                self.blackboard.sync_issues(
+                    list(self.blackboard.data.issues) + bad, self._round_idx)
+                self.blackboard.safe_save()
+            print(f"[guard] {len(bad)} 份交付物未通过校验，已记入黑板")
         return out
 
     # ---------- P4 Review (全体交叉评审) ----------
@@ -394,13 +573,41 @@ class PipelineEngine:
                          deliverables: dict[str, str]) -> tuple[list[Issue], dict[str, str]]:
         names = list(deliverables.keys())
         self._progress("review", {"__short__": f"全体交叉评审 · {len(names)}模型"})
-        d_block = "\n\n".join(f"## 交付物 — {n}\n{body}" for n, body in deliverables.items())
+
+        use_bb = self.use_blackboard and self.blackboard is not None
+        if use_bb:
+            bb_text = self.blackboard.as_json_text(self.bb_max_summary)
+            briefs = self.blackboard.briefs_block(self.bb_max_summary)
+            # 轮转分配全文：第 i 个评审者精读 [i, i+k) 环形取 k 份。
+            # 效果：每份交付物恰好被 k 个人精读（不会没人看），
+            # 而每个人只看 k 份而不是 n 份 —— token 从 O(n²) 降到 O(n·k)。
+            k = max(1, min(self.review_full_texts, len(names)))
+            assign: dict[str, list[str]] = {}
+            for i, who in enumerate(names):
+                assign[who] = [names[(i + j) % len(names)] for j in range(k)]
+        else:
+            d_block = "\n\n".join(f"## 交付物 — {n}\n{body}" for n, body in deliverables.items())
+            assign, k = {}, 0
 
         async def _r(who: str) -> Reply:
-            return await self.orch.ask_one(who, REVIEW_PROMPT.format(
-                who=who, requirement=requirement, fv=framework_v,
-                framework=framework, deliverables=d_block,
-            ))
+            if use_bb:
+                picked = "\n\n".join(
+                    f"## 交付物 — {n}\n{deliverables[n]}" for n in assign[who])
+                prompt = REVIEW_PROMPT_BB.format(
+                    who=who, k=k, requirement=requirement, fv=framework_v,
+                    framework=framework, blackboard=bb_text, briefs=briefs,
+                    deliverables=picked,
+                )
+            else:
+                prompt = REVIEW_PROMPT.format(
+                    who=who, requirement=requirement, fv=framework_v,
+                    framework=framework, deliverables=d_block,
+                )
+            reply, why = await self._ask_guarded(who, prompt)
+            if why:
+                print(f"[guard] {who} 的评审意见未通过校验（{human_reason(why)}），"
+                      f"按原文采纳但标记为低置信")
+            return reply
 
         reviews_reply = await self._group_concurrent(names, _r)
         reviews_text = {n: (r.text if r.ok else f"(失败 {r.error})") for n, r in reviews_reply.items()}
@@ -431,6 +638,75 @@ class PipelineEngine:
 
     # ---------- 框架升级 ----------
 
+    async def _shadow_manager(self, requirement: str, framework: str, fv: int,
+                              names: list[str]) -> None:
+        """C 项影子模式（决策权迁移前的并行验证 · 第 3 轮咨询一致建议）。
+
+        让 ChatGPT manager 在同一份需求上**平行做一遍分解**，结果写入
+        `state/shadow_decompose.json`，**不注入 P3、不替换 self.coord、不影响任何真实产出**。
+        连续若干轮结构相似度达标后，决策权迁移那一步才单独做（且要先人工确认）。
+
+        【防呆 · 这一刀最关键】
+        影子分解一旦抛异常或 ChatGPT 这轮挂了（LoginExpired / 禁用），
+        **绝不能**向上冒泡打断真实流水线。所有失败都吞掉只打日志。
+        yaml 里 `pipeline.shadow_enabled` 不配则整个方法连 ChatGPT 都不问。
+        """
+        pl = self.settings.get("pipeline", {})
+        if not pl.get("shadow_enabled"):
+            return
+        if "chatgpt" not in self.registry.names():
+            return
+        if self.registry.role_of("chatgpt") != "manager":
+            # 角色配置变了（ChatGPT 不再是 manager）时不强行影子
+            return
+        try:
+            worker_names = self._workers(names)
+            ref_lines = [f"- {n} ({self.registry.get(n).info or '综合'})"
+                         for n in worker_names]
+            prompt = SHADOW_PROMPT.format(
+                ref="\n".join(ref_lines), requirement=requirement,
+                framework=framework, fv=fv)
+            r = await self.orch.ask_one("chatgpt", prompt)
+            if not r.ok:
+                print(f"[shadow] ChatGPT 影子分解失败（忽略，不影响流水线）: {r.error}")
+                return
+            try:
+                js = json.loads(r.text[r.text.index("["): r.text.rindex("]") + 1])
+            except (ValueError, IndexError):
+                print("[shadow] ChatGPT 影子分解返回值非合法 JSON（忽略）")
+                return
+            # 追加式留档
+            try:
+                import hashlib
+                req_hash = hashlib.md5(
+                    requirement.encode("utf-8", "ignore")).hexdigest()[:12]
+            except Exception:
+                req_hash = str(len(requirement))
+            rec = {
+                "fv": fv,
+                "requirement_md5": req_hash,
+                "n_tasks": len(js),
+                "tasks": js,
+                "ts": time.time(),
+            }
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            sp = os.path.join(root, "state", "shadow_decompose.json")
+            try:
+                hist = json.loads(open(sp, encoding="utf-8").read()) if os.path.exists(sp) else []
+            except Exception:
+                hist = []
+            hist.append(rec)
+            os.makedirs(os.path.dirname(sp), exist_ok=True)
+            tmpf = sp + ".tmp"
+            with open(tmpf, "w", encoding="utf-8") as f:
+                json.dump(hist, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmpf, sp)
+            print(f"[shadow] ChatGPT manager 影子分解已留档：{len(js)} 个任务 → {sp}")
+        except Exception as e:
+            print(f"[shadow] 影子分解异常（忽略，不影响流水线）: {type(e).__name__}: {str(e)[:80]}")
+
     async def update_framework(self, old_framework: str, old_fv: int, new_fv: int,
                                issues: list[Issue]) -> str:
         issues_block = "\n".join(
@@ -455,6 +731,13 @@ class PipelineEngine:
         if pdir:
             os.makedirs(pdir, exist_ok=True)
 
+        # 共享黑板初始化（第 1 轮咨询 chatgpt 给的 ROI 第 1 名）
+        if self.use_blackboard:
+            base = pdir or os.path.dirname(
+                os.path.abspath(self.settings.get("log_file", "./logs/session.jsonl")))
+            self.blackboard = Blackboard(os.path.join(base, "blackboard.json"))
+            print(f"[blackboard] 已启用：{self.blackboard.path}")
+
         # PHASE1 框架讨论
         framework = await self.kickoff(requirement, names)
         fv = 1
@@ -464,6 +747,15 @@ class PipelineEngine:
         tasks = await self.decompose(requirement, framework, fv, names)
         self._dump(pdir, "tasks.json",
                    json.dumps([asdict(t) for t in tasks], ensure_ascii=False, indent=2))
+        if self.blackboard is not None:
+            async with self.blackboard.locked("pipeline.decompose"):
+                self.blackboard.sync_tasks(tasks)
+                self.blackboard.safe_save()
+
+        # C 项 · 影子模式（决策权迁移前的并行验证）：让 ChatGPT manager 平行做一遍分解留档，
+        # 不注入 P3、不影响真实产出。失败静默吞掉，绝不打断流水线。
+        # 开关在 settings.pipeline.shadow_enabled；默认关。
+        await self._shadow_manager(requirement, framework, fv, names)
 
         # 循环: P3 -> P4 -> (收敛?) -> (P5 修订+框架升级) -> 回到 P3
         deliverables: dict[str, str] = {}
@@ -472,13 +764,38 @@ class PipelineEngine:
         last_issues: list[Issue] = []
         while True:
             round_idx += 1
+            self._round_idx = round_idx
             # PHASE3 产出/修订
             deliverables = await self.produce(requirement, framework, fv, tasks, revision_hint)
             self._dump_deliverables(pdir, round_idx, deliverables)
 
+            if self.blackboard is not None:
+                # 各站产出 -> 黑板摘要。这一步是 qwen 第 2 轮点名的漏项：
+                # 「共识第 1 条已定『每轮输出结构化摘要、下轮只注入摘要』，但清单里
+                #   没有任何一条对应实现，否则 manager 上下文膨胀无解。」
+                async with self.blackboard.locked("pipeline.produce"):
+                    for who, body in deliverables.items():
+                        ok = bool(body) and not body.startswith("(失败")
+                        self.blackboard.mark_task(who, body, ok, round_idx)
+                        brief = await summarize_deliverable(
+                            self.coord, who, body, self.bb_max_summary)
+                        self.blackboard.set_summary(who, brief)
+                    self.blackboard.safe_save()
+
             # PHASE4 全体评审
             issues, reviews = await self.review_all(requirement, framework, fv, deliverables)
             last_issues = issues
+            if self.blackboard is not None:
+                async with self.blackboard.locked("pipeline.review"):
+                    self.blackboard.sync_issues(issues, round_idx)
+                    self.blackboard.safe_save()
+                    dangling = self.blackboard.dangling_issues(round_idx, max_idle=2)
+                    if dangling:
+                        # 硬约束 2 的落地：两轮没进展的问题由 manager 重新分配，
+                        # 而不是继续等一个根本不动的 owner。
+                        print(f"[blackboard] 悬空问题 {len(dangling)} 条，"
+                              f"已标记待 manager 重新分配："
+                              f"{', '.join(i.id for i in dangling)}")
             self._dump(pdir, f"round_{round_idx:02d}_reviews.md",
                        "\n\n".join(f"## {n}\n{r}" for n, r in reviews.items()))
             self._dump(pdir, f"round_{round_idx:02d}_issues.json",
