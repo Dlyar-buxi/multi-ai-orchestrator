@@ -156,6 +156,7 @@ class WebAgentDriver:
                 url_before = page.url or ""
                 # 指纹锚点：必须等渲染稳定后再取，否则 hydration 刷出的历史消息会被当成新回复
                 anchor = await self._stable_anchor(page)
+                anchor["message_ids"] = await self._message_ids(page)
 
                 if attempt == 1:
                     # attempt1：尝试 reload 页面（轻量恢复：刷新 React 状态/清理残帧）
@@ -163,6 +164,7 @@ class WebAgentDriver:
                         await page.reload(timeout=30000)
                         await asyncio.sleep(2.5)
                         anchor = await self._stable_anchor(page)
+                        anchor["message_ids"] = await self._message_ids(page)
                         url_before = page.url or ""
                     except Exception as e:
                         last_err = e
@@ -185,6 +187,7 @@ class WebAgentDriver:
                         continue
                     page = await self.pool.ensure_page(self.adapter)
                     anchor = await self._stable_anchor(page)
+                    anchor["message_ids"] = await self._message_ids(page)
                     url_before = page.url or ""
 
                 await self._send(page, prompt, anchor)
@@ -207,7 +210,8 @@ class WebAgentDriver:
                 finally:
                     self.pool.mark_idle(group, name)
                 text = await self._extract(page)
-                self.pool.remember_session(self.adapter, page.url)
+                # 优先级 b：把本轮回复长度一并写入会话记录，供 SessionManager 按 max_chars 轮换
+                self.pool.remember_session(self.adapter, page.url, reply_chars=len(text or ""))
                 return text
             except GroupBlocked:
                 raise  # CF 冷却期：重试无意义，快速失败（已在 browser/pool.py 定义）
@@ -500,6 +504,24 @@ class WebAgentDriver:
         except PWTimeout:
             return 0
 
+    async def _message_ids(self, page: Page) -> set[str]:
+        """当前 DOM 中所有 [data-message-id] 的 id 集合（"新回复身份确认"最强证据）。
+
+        ChatGPT 第9轮 / 待办 e：用"出现发送前不存在的 data-message-id"判定发送成功 / 新回复，
+        而非单纯 assistant 容器 count（count 在 DOM 重排时会虚高/虚低，会把旧容器误判成"新容器"
+        → 误 ack / 误把旧块当新回复）。无 id（旧页面/部分站点）时调用方退化为 count 比较。
+        """
+        try:
+            res = await page.evaluate(
+                "() => { const els = document.querySelectorAll('[data-message-id]');"
+                " const out = []; for (const e of els) {"
+                "   const id = e.getAttribute('data-message-id'); if (id) out.push(id); }"
+                " return out; }"
+            )
+            return set(res or [])
+        except Exception:
+            return set()
+
     # ---------- 回复锚点（指纹比对，替代纯 count 基线） ----------
     # 纯 count 基线在 React hydration 重挂载时会失效：SSR 先渲染 N 个节点、hydration 后
     # reconcile 变少 → 发送后的新块 count 永远追不上虚高 baseline → 假超时（ChatGPT 实测 ~50%）。
@@ -568,6 +590,9 @@ class WebAgentDriver:
             "long_ms": int(st.get("long_ms", max(self.stability_ms, 7000))),
             "grace_ms": int(rp.get("grace_ms", 1500)),
             "observe_grace_ms": int(rp.get("observe_grace_ms", 8000)),
+            # 优先级 a：Stop→Send 状态机去抖窗口。必须 > 工具栏 rerender 间隙(300~800ms)，
+            # 否则 Stop 消失→Send 出现之间「两者都不可见」的间隙会误触发（见 _stop_send_eval）。
+            "stop_send_settle_ms": int(rp.get("stop_send_settle_ms", 600)),
             # 【第 3 轮全员咨询 · qwen / deepseek / yuanbao 三家一致】
             # 无任何 DOM 信号的站点（既没有 stop/send 选择器、streaming hint 也没命中过）
             # 专用收尾阈值。默认 8s。
@@ -616,6 +641,27 @@ class WebAgentDriver:
             except Exception:
                 continue
         return False
+
+    @staticmethod
+    def _stop_send_eval(stop_visible: bool, send_visible: bool, has_send: bool,
+                        settle_ms: float, stop_gone_since: float | None, now: float):
+        """Stop→Send 状态机一步（纯函数，便于单测）—— 优先级 a。
+
+        返回 (stop_gone, stop_send_done, stop_gone_since_next)：
+          - stop_visible=True  → 仍在生成，**复位计时**（迟滞：Stop 重现即取消候选）。
+          - 否则启动/保持计时；elapsed>=settle 且 (send_visible 或 本站点无 send 选择器)
+            → 确认 transition 完成（stop_gone=stop_send_done=True）。
+          - 间隙保护：有 send 选择器但 send 尚未出现（rerender 间隙）→ 不确认，
+            等 send 出现且 elapsed 仍>=settle 才确认 —— 彻底避开「Stop 消失即误判完成」。
+        """
+        if stop_visible:
+            return False, False, None
+        if stop_gone_since is None:
+            stop_gone_since = now
+        elapsed = (now - stop_gone_since) * 1000
+        send_present = send_visible or (not has_send)
+        done = elapsed >= settle_ms and send_present
+        return done, done, stop_gone_since
 
     @staticmethod
     def _norm_hash(text: str) -> str:
@@ -907,7 +953,10 @@ class WebAgentDriver:
             # 误判重发 = 重复提问，比 300s 超时更严重，所以绝不单信号确认。
             # 15s 未确认 → 抛 SendAckTimeout：消息可能已提交但不确认，上层不应自动重发。
             jumped = bool(anchor.get("jumped")) if anchor else False
-            acked = await self._wait_send_ack(page, anchor_count, jumped=jumped, timeout_ms=15000)
+            acked = await self._wait_send_ack(
+                page, anchor_count, jumped=jumped,
+                anchor_ids=anchor.get("message_ids"), timeout_ms=15000,
+            )
             if not acked:
                 raise SendAckTimeout(
                     f"[{self.adapter.name}] send-ack 未确认（15s 内输入框未清空或新容器未出现，"
@@ -918,7 +967,8 @@ class WebAgentDriver:
 
     # ---------- Q3 ①② send-ack + 新容器 gate（ChatGPT 第7轮建议） ----------
     async def _wait_send_ack(self, page: Page, anchor_count: int,
-                             jumped: bool = False, timeout_ms: int = 15000) -> bool:
+                             jumped: bool = False, timeout_ms: int = 15000,
+                             anchor_ids: set[str] | None = None) -> bool:
         """Q3 ①：发送后确认消息已提交。
 
         双信号（皆成立才确认）：输入框被清空（read-back 为空）AND
@@ -926,8 +976,20 @@ class WebAgentDriver:
         单独"输入框清空"不可信——tiptap/React 重渲染有短暂窗口，误判会触发重复提问。
         每 poll 重新定位输入框（不持有跨重渲染的 handle）。
         超时（默认 15s）返回 False，由调用方抛 SendAckTimeout。
+
+        【2026-08-31 健壮性加固 · ChatGPT 第9轮升级】
+        ①（前序）chatgpt 发送后 composer 短暂重渲染/隐藏 → `_locate` 取不到输入框 → box_empty
+          误判 False → 双信号永不成立 → 误报 SendAckTimeout。加固：记录 saw_empty（曾观察到清空），
+          确认条件放宽为 `jumped` 或 `(new_assistant AND saw_empty)`。
+        ②（本轮 · ChatGPT 第9轮）`new_assistant` 不能只靠 assistant 容器 count（DOM 重排会让旧容器
+          "看起来像新容器" → 误 ack）。升级为：优先比对"发送前 message-id 集合"与"当前 message-id 集合"
+          的差集——出现此前不存在的 id 才认 new_assistant（最强证据，抗重排）；无 id 时退化为 count。
+          saw_empty 只是发送事件链的辅助证据，绝不作为独立确认信号。
+        ③ 防重复提问强度不变：new_assistant（真实新 id）仍是硬信号；仅放宽 box_empty 的"当前必须为真"
+          为"曾为真"，避免重渲染窗口误判。SendAckTimeout 仍语义为"可能已提交但不确认，勿自动重发"。
         """
         deadline = time.monotonic() + timeout_ms / 1000.0
+        saw_empty = False
         while time.monotonic() < deadline:
             try:
                 current_box = await self._locate(
@@ -937,11 +999,20 @@ class WebAgentDriver:
                 box_empty = not (content or "").strip()
             except Exception:
                 box_empty = False
+            if box_empty:
+                saw_empty = True
             try:
-                new_assistant = (await self._count_assistant_blocks(page)) > anchor_count
+                if anchor_ids is not None:
+                    # 优先 message-id 差集：出现发送前不存在的 id = 发送成功（最强证据，抗 DOM 重排）
+                    new_assistant = bool((await self._message_ids(page)) - anchor_ids)
+                else:
+                    # 无 id（旧页面/部分站点）退化为 count 比较
+                    new_assistant = (await self._count_assistant_blocks(page)) > anchor_count
             except Exception:
                 new_assistant = False
-            if box_empty and (new_assistant or jumped):
+            if jumped:
+                return True
+            if new_assistant and saw_empty:
                 return True
             await asyncio.sleep(0.5)
         return False
@@ -957,13 +1028,24 @@ class WebAgentDriver:
         if anchor.get("jumped"):
             return
         baseline = int(anchor.get("count", 0))
+        anchor_ids = anchor.get("message_ids")
         deadline = time.monotonic() + timeout_ms / 1000.0
         while time.monotonic() < deadline:
+            grew = False
             try:
                 current = await self._count_assistant_blocks(page)
+                if current > baseline:
+                    grew = True
             except Exception:
                 current = 0
-            if current > baseline:
+            # message-id 差集优先：发送后出现了新 id（我们的消息已落库）即放行
+            if not grew and anchor_ids is not None:
+                try:
+                    if (await self._message_ids(page)) - anchor_ids:
+                        grew = True
+                except Exception:
+                    pass
+            if grew:
                 return
             await asyncio.sleep(0.5)
         raise NewContainerTimeout(
@@ -992,6 +1074,8 @@ class WebAgentDriver:
         坑（chatgpt 明确指出）：
           - Stop→Send 不能做成 `if not stop and send` 的绝对条件：Stop 消失到 Send 出现
             中间有 300~800ms toolbar rerender 两者都不可见，会漏判。要看三者的**加权组合**。
+            → 优先级 a 已用 `_stop_send_eval` 状态机（迟滞 + settle 去抖）落实：Stop 重现即复位，
+              需「Stop 持续消失 + Send 出现」稳定 settle_ms 才确认，间隙不再误触发。
           - hash 的对象必须是 normalized_text，不是 outerHTML —— 生成结束后页面还会补
             citation / footer / 操作按钮，outerHTML 必然变。
 
@@ -1020,6 +1104,7 @@ class WebAgentDriver:
         saw_stream = False          # 是否真的观察到过"生成中"状态
         last_text, stable_since = "", None
         observe_since = None    # 观察带（0.70~0.90）进入时刻
+        stop_gone_since = None  # 优先级 a：Stop→Send 状态机计时（迟滞用）
         polls = 0
         incomplete_noticed: set[str] = set()   # 同一原因只提示一次，避免刷屏
         while time.time() - start < timeout:
@@ -1075,19 +1160,36 @@ class WebAgentDriver:
             reasons = []
             limit = self._stability_limit(len(text), pol)
             stable_ok = bool(stable_since and stable_ms >= limit)
+            # —— 优先级 a：Stop→Send 状态机（迟滞 + settle 去抖）——
+            # 旧逻辑 stop_gone = not stop_visible 是瞬时布尔：Stop 消失到 Send 出现之间有
+            # 300~800ms 工具栏 rerender 间隙（两者都不可见），会漏判/误判。状态机要求
+            # 「Stop 持续消失 + (Send 出现 或 无 send 选择器)」稳定 settle_ms 才确认，
+            # Stop 重现立即复位（迟滞），彻底避开间隙（见 _stop_send_eval）。
+            stop_send_done = False
             if scfg["stop"]:
-                stop_gone = not await self._any_visible(page, scfg["stop"])
+                stop_visible = await self._any_visible(page, scfg["stop"])
+                send_visible = bool(scfg["send"]) and (await self._any_visible(page, scfg["send"]))
+                stop_gone, stop_send_done, stop_gone_since = self._stop_send_eval(
+                    stop_visible, send_visible, bool(scfg["send"]),
+                    pol["stop_send_settle_ms"], stop_gone_since, time.time(),
+                )
             else:
-                # 只有 streaming hint 的站点：hint 从「有」变「无」即生成结束
+                # 只有 streaming hint 的站点：hint 从「有」变「无」即生成结束（沿用旧语义）
                 stop_gone = saw_stream
 
             core_max = w_stable + w_stop
             core = (w_stable if stable_ok else 0.0) + (w_stop if stop_gone else 0.0)
+            # Stop→Send 状态机确认 = 最强「完成」证据：即便短回复(len<=20)也直接给满核心分，
+            # 走下方 grace+hash+结构校验（解决「短回复卡 15s force」问题，待问③）。
+            if stop_send_done and text:
+                core = core_max
             conf = core / core_max if core_max else 0.0
             if stable_ok:
                 reasons.append(f"text stable {stable_ms:.0f}ms>={limit}ms")
             if w_stop and stop_gone:
                 reasons.append("stop disappeared" if scfg["stop"] else "streaming hint gone")
+            if stop_send_done:
+                reasons.append(f"Stop→Send 状态机确认(settle {pol['stop_send_settle_ms']}ms)")
             if w_send and await self._any_visible(page, scfg["send"]):
                 conf = min(1.0, conf + 0.10)
                 reasons.append("send visible")
