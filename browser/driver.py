@@ -34,6 +34,32 @@ from core.observability import emit as obs_emit
 from browser.mdextract import extract_markdown_safe
 
 
+# ---------- Q1-④ 输入框定位评分器常量（ChatGPT 第6轮建议） ----------
+# 历史消息树选择器：命中即排除候选（负向证据，非硬门槛）。
+HISTORY_SELECTORS = (
+    "[data-message-id]",
+    ".message",
+    "[role='article']",
+)
+
+# 明显属于输入/编辑区域的语义信号，只用于加分，不作为硬依赖。
+COMPOSER_HINTS = (
+    "[data-testid*='composer']",
+    "[class*='composer']",
+    "[class*='prompt']",
+    "[class*='input']",
+    "[class*='editor']",
+    "[contenteditable='true']",
+)
+
+# 规范化的可编辑元素选择器集合（参考用；硬性可编辑判定仍走 _truly_editable）。
+EDITABLE_SELECTOR = (
+    "textarea, "
+    "input:not([type='hidden']), "
+    "[contenteditable='true']"
+)
+
+
 class WebAgentDriver:
     def __init__(self, pool: BrowserPool, adapter: Adapter, settings: dict):
         self.pool = pool
@@ -193,51 +219,77 @@ class WebAgentDriver:
             ) from last_err
         raise last_err
 
-    # ---------- 定位 ----------
+    # ---------- 定位（Q1-④ 评分器版，ChatGPT 第6轮建议） ----------
     async def _locate(self, page: Page, selectors: list[str], timeout: int = 20000,
                       editable: bool = False) -> Locator:
-        """ChatGPT 第二轮建议：候选过滤用 visible + editable + enabled 组合
-        （不在 selector 字符串里加 :visible，保持 Playwright 扩展语法兼容性）。
-        editable 只对输入框开启——发送按钮是 button，不是 editable。
+        """ChatGPT 第6轮建议（方案 b）：`_locate` 保持**无副作用的候选发现器**，
+        只读取 DOM 评分，不写哨兵串（写回验证留给 `_send._write_and_verify`）。
 
-        【重大修复 2026-08-31】原来写死 `page.locator(sel).last`：
-        有多个匹配时直接取最后一个，而**最后一个常常是历史消息里的只读渲染块**。
-        doubao 实锤：`.tiptap.ProseMirror` 命中了一个 contenteditable='false' 的元素，
-        Playwright 的 is_editable() 对它照样返回 True（只查元素自身，不逐层看祖先），
-        于是 insert_text 读回 0 字符、type 只进去 20 字符，最终报
-        "write-read-back 未通过"——看起来像发送链路坏了，**其实定位就错了**。
+        逻辑：收集每个 selector 的全部候选 → 过滤（可见/历史树排除/focusable/
+        truly_editable/enabled）→ 评分（面积 + activeElement + composer 语义 +
+        viewport 底部弱信号）→ 取最高分。editable=True 走严格 `_score_inputs`，
+        editable=False（如发送按钮）走轻量评分（仅可见+enabled+面积+active），
+        保持原 selector 语义不被破坏。
 
-        改为：遍历全部匹配，从后往前挑第一个**真正可编辑**的。
+        【必须有】visible / enabled / _truly_editable / 历史树排除 / 候选重新查询 /
+        最终 `_write_and_verify` 验证。
+        【可后置】activeElement / composer 语义 / viewport 底部 / 面积归一化（皆是排序信号）。
+
+        【重大修复 2026-08-31】原名"从后往前挑第一个真正可编辑的"仍可能命中历史只读块
+        （doubao 实测 `.tiptap.ProseMirror` 命中 contenteditable='false' 的祖先，
+        Playwright is_editable 照回 True → 读回 0 字符）。改评分器后，历史树命中直接排除，
+        且面积/active/composer 把真 composer 推到最前。
         """
         self.last_hit_selector = None
         deadline = time.time() + timeout / 1000
         while time.time() < deadline:
+            candidates: list[tuple[str, int, Locator]] = []
             for sel in selectors:
                 try:
                     base = page.locator(sel)
                     n = await base.count()
-                    if not n:
-                        continue
-                    # 从后往前：真输入框通常靠后，但只读块也可能在最后，所以逐个验
-                    for i in range(n - 1, -1, -1):
-                        cand = base.nth(i)
-                        if not await cand.is_visible():
-                            continue
-                        if editable:
-                            # 排除 aria-hidden 隐藏 fallback（如 chatgpt 的同名 fallback textarea）
-                            try:
-                                if await cand.get_attribute("aria-hidden") == "true":
-                                    continue
-                            except Exception:
-                                pass
-                            if not await self._truly_editable(cand):
-                                continue
-                        if not await cand.is_enabled():
-                            continue
-                        self.last_hit_selector = f"{sel}[{i}]" if n > 1 else sel
-                        return cand
+                    for i in range(n):
+                        candidates.append((sel, i, base.nth(i)))
                 except PWTimeout:
                     continue
+                except Exception:
+                    continue
+
+            if candidates:
+                if editable:
+                    scored = await self._score_inputs(page, candidates)
+                else:
+                    scored = []
+                    for sel, i, cand in candidates:
+                        try:
+                            if not await cand.is_visible():
+                                continue
+                            if not await cand.is_enabled():
+                                continue
+                            area = await self._visible_area(cand)
+                            active = await self._is_active_element(page, cand)
+                            score = area ** 0.5
+                            if active:
+                                score += 120.0
+                            scored.append((score, cand,
+                                           {"selector": sel, "index": i,
+                                            "area": area, "active": active}))
+                        except Exception:
+                            continue
+                    scored.sort(
+                        key=lambda x: (x[0], x[2]["active"], x[2]["area"]),
+                        reverse=True,
+                    )
+
+                if scored:
+                    _, best, meta = scored[0]
+                    sel = meta["selector"]
+                    index = meta["index"]
+                    self.last_hit_selector = (
+                        f"{sel}[{index}]" if await page.locator(sel).count() > 1 else sel
+                    )
+                    return best
+
             await asyncio.sleep(0.3)
         raise RuntimeError(
             f"[{self.adapter.name}] 未找到元素，候选选择器全部失效: {selectors}"
@@ -266,6 +318,157 @@ class WebAgentDriver:
             }"""))
         except Exception:
             return False
+
+    # ---------- Q1-④ 评分器 helper（ChatGPT 第6轮建议） ----------
+    @staticmethod
+    async def _in_history_tree(loc: Locator) -> bool:
+        """候选本身或任一祖先是否命中明显的历史消息树。异常保守返 False（保留候选）。"""
+        try:
+            return bool(await loc.evaluate(
+                """(el, selectors) => {
+                    if (!el) return true;
+                    for (const sel of selectors) {
+                        if (el.matches(sel) || el.closest(sel)) return true;
+                    }
+                    return false;
+                }""",
+                list(HISTORY_SELECTORS),
+            ))
+        except Exception:
+            return False
+
+    @staticmethod
+    async def _is_focusable(loc: Locator) -> bool:
+        """元素是否具备成为真正输入目标的基本聚焦条件。"""
+        try:
+            return bool(await loc.evaluate(
+                """el => {
+                    if (!el || !el.isConnected) return false;
+                    const s = getComputedStyle(el);
+                    if (s.display === 'none' ||
+                        s.visibility === 'hidden' ||
+                        s.pointerEvents === 'none') return false;
+                    if (el.matches(':disabled')) return false;
+                    const tag = el.tagName.toLowerCase();
+                    const ce = el.isContentEditable;
+                    if (tag === 'textarea' || tag === 'input') {
+                        if (el.readOnly) return false;
+                        if (el.disabled) return false;
+                    }
+                    if (ce) return true;
+                    if (tag === 'textarea' || tag === 'input') return true;
+                    return el.tabIndex >= 0;
+                }"""
+            ))
+        except Exception:
+            return False
+
+    @staticmethod
+    async def _visible_area(loc: Locator) -> float:
+        """可见 bounding box 面积；拿不到时返 0，不淘汰候选。"""
+        try:
+            box = await loc.bounding_box()
+            if not box:
+                return 0.0
+            w = max(0.0, float(box.get("width", 0)))
+            h = max(0.0, float(box.get("height", 0)))
+            if w <= 0 or h <= 0:
+                return 0.0
+            return w * h
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    async def _is_active_element(page, loc: Locator) -> bool:
+        """候选是否为当前 document.activeElement（用 locator.evaluate 比对自身
+        ownerDocument，规避 iframe 跨域取不到 activeElement 的坑）。"""
+        try:
+            return bool(await loc.evaluate(
+                """el => {
+                    const root = el.ownerDocument;
+                    const active = root.activeElement;
+                    if (active === el) return true;
+                    if (active && el.contains(active)) return true;
+                    if (active && active.contains(el)) return true;
+                    return false;
+                }"""
+            ))
+        except Exception:
+            return False
+
+    async def _composer_score(self, page, loc: Locator, area: float,
+                              active: bool) -> float:
+        """软评分：面积(sqrt 上限 500) + active(+120) + composer 语义(+80) +
+        viewport 底部弱信号(≤40)。"""
+        score = 0.0
+        score += min(area ** 0.5, 500.0)
+        if active:
+            score += 120.0
+        try:
+            info = await loc.evaluate(
+                """(el, hints) => {
+                    let composer = false;
+                    for (const sel of hints) {
+                        if (el.matches(sel) || el.closest(sel)) { composer = true; break; }
+                    }
+                    const r = el.getBoundingClientRect();
+                    const vh = window.innerHeight || 0;
+                    let bottom = 0;
+                    if (vh > 0 && r.height > 0) {
+                        const distance = Math.max(0, vh - r.bottom);
+                        bottom = Math.max(0, 40 - Math.min(distance, 40));
+                    }
+                    return { composer, bottom };
+                }""",
+                list(COMPOSER_HINTS),
+            )
+            if info.get("composer"):
+                score += 80.0
+            score += float(info.get("bottom", 0))
+        except Exception:
+            pass
+        return score
+
+    async def _score_inputs(self, page,
+                            candidates: list[tuple[str, int, Locator]]) -> list:
+        """editable 候选过滤 + 评分，返回 [(score, locator, meta), ...] 降序。
+
+        过滤链（硬判据）：可见 → 排除 aria-hidden fallback → 排除历史树 → focusable
+        → truly_editable → enabled。通过者按面积/active/composer/viewport 软评分排序。
+        """
+        scored: list = []
+        for sel, index, cand in candidates:
+            try:
+                if not await cand.is_visible():
+                    continue
+                # 排除 aria-hidden 隐藏 fallback（如 chatgpt 同名 fallback textarea）
+                try:
+                    if await cand.get_attribute("aria-hidden") == "true":
+                        continue
+                except Exception:
+                    pass
+                if await self._in_history_tree(cand):
+                    continue
+                if not await self._is_focusable(cand):
+                    continue
+                if not await self._truly_editable(cand):
+                    continue
+                if not await cand.is_enabled():
+                    continue
+                area = await self._visible_area(cand)
+                active = await self._is_active_element(page, cand)
+                score = await self._composer_score(cand, page, area, active)
+                scored.append((score, cand,
+                               {"selector": sel, "index": index,
+                                "area": area, "active": active}))
+            except Exception:
+                # SPA 重渲染导致 stale/detached，跳过瞬时候选
+                continue
+        scored.sort(
+            key=lambda x: (x[0], x[2]["active"], x[2]["area"]),
+            reverse=True,
+        )
+        return scored
 
     async def _count_assistant_blocks(self, page: Page) -> int:
         try:
