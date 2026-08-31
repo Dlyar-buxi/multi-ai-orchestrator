@@ -100,6 +100,9 @@ class BrowserPool:
         # ChatGPT 建议：CF 挑战后整组冷却（GROUP_CF_BLOCKED），不再无限等待撞评分
         self._cf_blocked_until: dict[str, float] = {}
         self._sessions = self._load_state()
+        # Q1-③ 恢复 prompt：记录"哪个 agent 的页面刚被 revive 过"。
+        # pipeline 在下次向该 agent 发问前 consume 一次，决定要不要 prepend 恢复 prompt。
+        self._revived: dict[str, bool] = {}
         self._monitor = HealthMonitor(self, interval_sec=30)
         # stop 时是否允许覆盖 backup（异常 revive 路径 → False）
         self._clean_stop = True
@@ -333,6 +336,27 @@ class BrowserPool:
         """除 agent 自己以外，本组还有谁在等回复。"""
         return sorted(self._busy.get(group, set()) - {agent})
 
+    # ---------- Q1-③ 恢复 prompt：revive 标记 ----------
+    def mark_revived(self, group: str, culprit: str | None = None) -> None:
+        """标记本组有 agent 的页面刚被「真正重启」（context 重建 / profile rollback / force clean）。
+
+        culprit 给定 → 只标它自己（driver 触发，知道是谁）；
+        culprit 为 None（HealthMonitor force revive，整组确实无响应）→ 标整组在途 agent。
+        step① 轻量 reload 不标：SPA 会重新拉回会话历史，模型没丢上下文，无需恢复 prompt。
+        """
+        if culprit:
+            self._revived[culprit] = True
+        else:
+            for a in self._busy.get(group, set()):
+                self._revived[a] = True
+
+    def consume_revived(self, agent: str) -> bool:
+        """消费一次"刚 revive"标记：返回 True 并清零（一次性、仅触发一次恢复 prompt）。"""
+        if self._revived.get(agent):
+            self._revived[agent] = False
+            return True
+        return False
+
     def _page_busy(self, page: Page, group: str, culprit: str) -> bool:
         """这一页是不是「除 culprit 之外某个正在等回复的 agent」的？"""
         for agent, p in self._busy_pages.get(group, {}).items():
@@ -445,6 +469,7 @@ class BrowserPool:
             else:
                 await self._launch_group(name)
                 obs_emit(name, "REVIVE", "STEP2_CONTEXT_RESTART")
+                self.mark_revived(name, culprit)
                 return
         except Exception as e:
             print(f"[pool] revive({name}) step② context restart fail: {type(e).__name__}: {e}")
@@ -462,6 +487,7 @@ class BrowserPool:
                 await self._launch_group(name)
             print(f"[pool] revive({name}) step③ rollback OK（cookie 需要调用方重新注入）")
             obs_emit(name, "REVIVE", "STEP3_ROLLBACK_OK")
+            self.mark_revived(name, culprit)
             return
         except Exception as e:
             print(f"[pool] revive({name}) step③ rollback fail: {e}")
@@ -469,6 +495,7 @@ class BrowserPool:
         # ④ 兜底：杀进程清锁
         print(f"[pool] revive({name}) step④ force clean…")
         obs_emit(name, "REVIVE", "STEP4_FORCE_CLEAN")
+        self.mark_revived(name, culprit)
         try:
             import psutil  # type: ignore
             for p in psutil.process_iter(["pid", "name"]):

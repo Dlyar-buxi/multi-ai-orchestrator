@@ -42,6 +42,24 @@ class NodeHealth:
     def cooling(self) -> bool:
         return time.time() < self.cooldown_until
 
+    # Q1-① availability_cache 视图：checked_at / reason / status 三件套
+    @property
+    def checked_at(self) -> float:
+        return self.last_probe
+
+    @property
+    def reason(self) -> str:
+        return self.last_error
+
+    @property
+    def status(self) -> str:
+        """availability_cache 状态：healthy / unhealthy / unknown / cooling。"""
+        if self.cooling:
+            return "cooling"
+        if not self.last_probe:
+            return "unknown"
+        return "healthy" if self.ok else "unhealthy"
+
     def status_line(self) -> str:
         if self.cooling:
             left = int(self.cooldown_until - time.time())
@@ -69,14 +87,16 @@ class FailoverChain:
     """
 
     def __init__(self, order: list[str], probe_fn=None,
-                 probe_ttl_s: float = 600.0,
+                 probe_ttl_s: float = 300.0,
                  cooldown_s: float = 300.0,
+                 login_expired_cooldown_s: float = 900.0,
                  max_fail: int = 2,
                  enabled: bool = True):
         self.order = list(order)
         self.probe_fn = probe_fn
-        self.probe_ttl_s = float(probe_ttl_s)
+        self.probe_ttl_s = float(probe_ttl_s)       # Q1-①：availability_cache TTL=5min
         self.cooldown_s = float(cooldown_s)
+        self.login_expired_cooldown_s = float(login_expired_cooldown_s)  # Q1-①：登录过期冷却15min
         self.max_fail = int(max_fail)          # 连续失败这么多次就进冷却
         self.enabled = bool(enabled)
         self.health: dict[str, NodeHealth] = {n: NodeHealth(n) for n in self.order}
@@ -157,11 +177,28 @@ class FailoverChain:
         h.total_fail += 1
         h.last_error = str(error)[:200]
         h.last_probe = time.time()
+        # Q1-①：登录过期是确定性故障（cookie/sessionKey 失效），重试只会浪费整轮，
+        # 直接冷却 15min 防降级环；跳过冷却等用户重导 cookie 后自动重新探活。
+        if _is_login_expired(error):
+            h.cooldown_until = time.time() + self.login_expired_cooldown_s
+            print(f"[failover] {name} 登录过期，冷却 {self.login_expired_cooldown_s:.0f}s"
+                  f"（15min，防降级环）：{h.last_error}")
+            return
         if h.fail_streak >= self.max_fail:
             # 连续失败够了就进冷却：别在已知坏掉的节点上一次次撞墙
             h.cooldown_until = time.time() + self.cooldown_s
             print(f"[failover] {name} 连续失败 {h.fail_streak} 次，"
                   f"冷却 {self.cooldown_s:.0f}s：{h.last_error}")
+
+    async def warmup(self) -> None:
+        """Q1-① 启动预热：一次性探活所有节点，建立 availability_cache 基线。
+        之后每轮 pick 会按 5min TTL 自动刷新过期节点；降级触发时 available(force=True)
+        会强制即时复核。无需在热路径上每次都探。"""
+        for name in self.order:
+            try:
+                await self._probe(name)
+            except Exception:
+                pass
 
     def reset(self, name: str) -> None:
         """手动把节点放回链上（例如用户重新导出了 cookie）。"""
@@ -174,6 +211,18 @@ class FailoverChain:
 
     def snapshot(self) -> str:
         return "\n".join("  " + self.health[n].status_line() for n in self.order)
+
+
+# Q1-①：登录过期是确定性故障（cookie / sessionKey 失效），重试无意义，
+# 直接长冷却（默认 15min）防降级环；用户重导 cookie 后冷却到期自动重新探活。
+_LOGIN_EXPIRED_HINTS = (
+    "loginexpired", "login_expired", "登录过期", "请登录", "重新登录", "sessionkey",
+)
+
+
+def _is_login_expired(error: str) -> bool:
+    e = (error or "").lower()
+    return any(h in e for h in _LOGIN_EXPIRED_HINTS)
 
     def as_dict(self) -> dict:
         return {n: {

@@ -26,6 +26,9 @@ from core.blackboard import Blackboard, SchemaError, summarize_deliverable
 from core.concurrency import group_concurrent
 from core.models import Reply, SessionLog
 from core.reply_validator import human_reason, validate_reply
+# Q1-③ 恢复 prompt 构造器（ChatGPT 第5轮） + 统一结构化事件日志（Q4）
+from core.recovery import recovery_prompt
+from core.observability import emit as obs_emit
 from local_llm.cloud_client import CloudClient
 from local_llm.ollama_client import OllamaClient
 
@@ -320,10 +323,13 @@ class PipelineEngine:
         self.guard_retry = int(pl.get("guard_retry", 1))   # doubao: 最多 2 次重试 = 首问 + 1 重问
         self.guard_min_chars = int(pl.get("guard_min_chars", 0)) or None
         self._round_idx = 0        # 当前讨论会轮次，黑板写入时用作 issue 的轮次戳
+        self._last_round_summary = ""   # Q1-③：上一轮摘要，revive 后 prepend 给模型"接上"用
 
     # ---------- 假成功校验（Fake-Success Guard） ----------
 
-    async def _ask_guarded(self, who: str, prompt: str) -> tuple[Reply, str]:
+    async def _ask_guarded(self, who: str, prompt: str,
+                           framework: str | None = None,
+                           last_summary: str | None = None) -> tuple[Reply, str]:
         """发一次问 + 内容有效性校验；不通过就**把判定原因告诉模型**并重问。
 
         为什么必须做（第 2 轮全员咨询，chatgpt / doubao / deepseek / qwen 一致排第一）：
@@ -333,8 +339,30 @@ class PipelineEngine:
           chatgpt 原话："降级链和假成功校验应放在黑板改造之前，否则错误回复可能
           进入共享状态，污染后续所有 agent。"
 
+        Q1-③ 恢复 prompt（ChatGPT 第5轮）：若该 agent 页面上一轮被 revive 过
+        （pool.consume_revived 返回 True），在发问前 prepend 恢复上下文
+        （黑板 + 当前框架 + 上一轮摘要），让模型"接上"而不是"重来"。
+        只触发一次、纯增量——正常轮（flag 为 False）走原 prompt，零回归。
+
         返回 (reply, reason)：reason 为空串表示通过，否则是最后一次判定的原因码。
         """
+        # Q1-③：页面刚被 revive，DOM/会话历史可能已丢，先把"项目状态"塞回去再发当前任务。
+        # 防御：pool 缺 consume_revived（测试/异常构造的引擎）时静默跳过，不中断流水线。
+        revived = False
+        if self.blackboard is not None and self.pool is not None:
+            consume = getattr(self.pool, "consume_revived", None)
+            if consume is not None:
+                revived = bool(consume(who))
+        if revived:
+            rec = recovery_prompt(
+                board=self.blackboard.as_json_text(self.bb_max_summary),
+                framework=framework or "",
+                last_summary=last_summary or self._last_round_summary or "(无历史轮次)",
+                task=prompt,
+            )
+            prompt = rec + "\n\n---\n\n" + prompt
+            obs_emit(who, "RECOVERY", "INJECT_PROMPT", reason="page revived since last ask")
+
         if not self.guard_enabled:
             return await self.orch.ask_one(who, prompt), ""
 
@@ -538,7 +566,9 @@ class PipelineEngine:
                     others=other_by_agent[who], subtask=t.subtask,
                     deliverable=t.deliverable, note=t.background_note or "无",
                 )
-            return await self._ask_guarded(who, prompt)
+            return await self._ask_guarded(
+                who, prompt, framework=framework,
+                last_summary=self._last_round_summary)
 
         replies = await self._group_concurrent(names, _worker)
         out: dict[str, str] = {}
@@ -603,7 +633,9 @@ class PipelineEngine:
                     who=who, requirement=requirement, fv=framework_v,
                     framework=framework, deliverables=d_block,
                 )
-            reply, why = await self._ask_guarded(who, prompt)
+            reply, why = await self._ask_guarded(
+                who, prompt, framework=framework,
+                last_summary=self._last_round_summary)
             if why:
                 print(f"[guard] {who} 的评审意见未通过校验（{human_reason(why)}），"
                       f"按原文采纳但标记为低置信")
@@ -751,6 +783,8 @@ class PipelineEngine:
             async with self.blackboard.locked("pipeline.decompose"):
                 self.blackboard.sync_tasks(tasks)
                 self.blackboard.safe_save()
+        # Q1-③：首轮产出前的"上一轮摘要"占位（revive 后给模型接上使用）
+        self._last_round_summary = "（已完成 P2 子任务分解，等待首轮产出）"
 
         # C 项 · 影子模式（决策权迁移前的并行验证）：让 ChatGPT manager 平行做一遍分解留档，
         # 不注入 P3、不影响真实产出。失败静默吞掉，绝不打断流水线。
@@ -785,6 +819,10 @@ class PipelineEngine:
             # PHASE4 全体评审
             issues, reviews = await self.review_all(requirement, framework, fv, deliverables)
             last_issues = issues
+            # Q1-③：更新"上一轮摘要"，供下一轮（若该 agent 被 revive）恢复 prompt 使用
+            self._last_round_summary = (
+                f"第{round_idx}轮评审完成：合并出 {len(issues)} 条问题，"
+                f"统一框架当前 v{fv}。")
             if self.blackboard is not None:
                 async with self.blackboard.locked("pipeline.review"):
                     self.blackboard.sync_issues(issues, round_idx)
