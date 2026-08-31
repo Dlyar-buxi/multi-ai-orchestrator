@@ -25,8 +25,8 @@ from .guard import HealthMonitor, detect_cloudflare, CloudflareChallenge
 from core.observability import emit as obs_emit
 # 代理双级健康检查（ChatGPT 第9轮优先级 d）：TCP 探活 + HTTP 真连通，根治「端口可连但转发死」假活
 from core.proxy_health import wait_proxy_healthy, ProxyHealthResult, DEFAULT_HTTP_TARGET
-
-STATE_PATH = str((Path(__file__).resolve().parent.parent / "state" / "session_urls.json"))
+# 会话复用/轮换（ChatGPT 第9轮优先级 b）：按 max_turns/max_chars 自动 rotate，逻辑见 browser/session.py
+from .session import SessionManager
 
 CF_COOLDOWN_SEC = 900  # ChatGPT 建议：CF 挑战出现后整组下线 15 分钟，避免反复撞 CF 评分
 
@@ -42,7 +42,16 @@ class BrowserPool:
         self.headless = b.get("headless", False)
         self.nav_timeout = int(b.get("nav_timeout", 45)) * 1000
         self.session_reuse = b.get("session_reuse", True)
-        self.session_reuse_limit = int(b.get("session_reuse_limit", 20))
+        # 优先级 b：会话轮换阈值（替代原 session_reuse_limit=10000 的纯次数计数）
+        sess_cfg = b.get("session", {}) or {}
+        self._sm = SessionManager(
+            enabled=self.session_reuse,
+            max_turns=int(sess_cfg.get("max_turns", 80)),
+            max_chars=int(sess_cfg.get("max_chars", 200000)),
+            on_rotate=lambda agent, reason: obs_emit(
+                agent, "SESSION", "ROTATE", attempt=0, reason=reason
+            ),
+        )
 
         # groups 原始配置（profile 相对路径可能是用户老配置写的 ./ff_profile_private_v2 等）
         raw_groups: dict = b.get("groups", {"normal": {"profile": "./ff_profile_normal", "proxy": None}})
@@ -88,7 +97,7 @@ class BrowserPool:
         self._busy_pages: dict[str, dict[str, Page]] = {}
         # ChatGPT 建议：CF 挑战后整组冷却（GROUP_CF_BLOCKED），不再无限等待撞评分
         self._cf_blocked_until: dict[str, float] = {}
-        self._sessions = self._load_state()
+        # 会话状态（session_urls.json）现由 SessionManager 持有，见 browser/session.py
         # Q1-③ 恢复 prompt：记录"哪个 agent 的页面刚被 revive 过"。
         # pipeline 在下次向该 agent 发问前 consume 一次，决定要不要 prepend 恢复 prompt。
         self._revived: dict[str, bool] = {}
@@ -96,43 +105,15 @@ class BrowserPool:
         # stop 时是否允许覆盖 backup（异常 revive 路径 → False）
         self._clean_stop = True
 
-    # ---------- 会话记忆（保持兼容） ----------
-    def _load_state(self) -> dict:
-        try:
-            with open(STATE_PATH, encoding="utf-8") as f:
-                return json.load(f)
-        except (OSError, json.JSONDecodeError):
-            return {}
-
-    def _save_state(self):
-        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(self._sessions, f, ensure_ascii=False, indent=2)
-
+    # ---------- 会话记忆（委托 SessionManager；轮换/阈值逻辑见 browser/session.py） ----------
     def remembered_session(self, adapter: Adapter) -> str | None:
-        if not self.session_reuse:
-            return None
-        rec = self._sessions.get(adapter.name)
-        if not rec or "url" not in rec:
-            return None
-        if rec.get("uses", 0) >= self.session_reuse_limit:
-            self._sessions.pop(adapter.name, None)
-            self._save_state()
-            return None
-        return rec["url"]
+        return self._sm.remembered_session(adapter)
 
-    def remember_session(self, adapter: Adapter, url: str):
-        if not self.session_reuse or ("/chat" not in url and "/c/" not in url and "/a/chat" not in url):
-            return
-        rec = self._sessions.get(adapter.name, {})
-        rec["url"] = url
-        rec["uses"] = rec.get("uses", 0) + 1
-        self._sessions[adapter.name] = rec
-        self._save_state()
+    def remember_session(self, adapter: Adapter, url: str, *, reply_chars: int = 0):
+        self._sm.remember_session(adapter, url, reply_chars=reply_chars)
 
     def forget_sessions(self):
-        self._sessions = {}
-        self._save_state()
+        self._sm.forget()
 
     # ---------- 视口尺寸（P2：1280×720 稳定优先 + DPR 保守缩） ----------
     def _viewport(self, w: int, h: int, dpr: float = 1.0) -> dict:
@@ -651,7 +632,8 @@ class BrowserPool:
                 new_page = True
             try:
                 await page.goto(resume, timeout=self.nav_timeout)
-                await asyncio.sleep(2.5)
+                # 优先等页面真就绪（ready_function / 通用 ready），避免盲目 sleep(2.5) 返回还没加载完的会话
+                await self._page_ready(page, adapter, timeout=8.0)
                 await self._check_cf(page)
                 return page
             except CloudflareChallenge:
