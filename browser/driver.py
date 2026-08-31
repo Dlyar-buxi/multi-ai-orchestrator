@@ -60,6 +60,21 @@ EDITABLE_SELECTOR = (
 )
 
 
+class SendAckTimeout(Exception):
+    """Q3 ①：发送后 15s 内未能确认 send-ack（输入框清空 + 新 assistant 容器出现）。
+
+    语义是「提交可能已成功但 DOM 未确认」。上层**不应**自动重发同一 prompt——
+    重发会造成重复提问，比 300s 超时更严重（ChatGPT 第7轮明确警告）。
+    """
+
+
+class NewContainerTimeout(Exception):
+    """Q3 ②：发送成功后 30s 内 assistant 新容器（count N→N+1）未出现。
+
+    同样不应自动重发——消息很可能已经提交，只是新容器没渲染出来。
+    """
+
+
 class WebAgentDriver:
     def __init__(self, pool: BrowserPool, adapter: Adapter, settings: dict):
         self.pool = pool
@@ -173,6 +188,7 @@ class WebAgentDriver:
                     url_before = page.url or ""
 
                 await self._send(page, prompt, anchor)
+                # 发送后检测是否跳转到新会话页（URL 变化）
                 jumped = False
                 for _ in range(6):
                     await asyncio.sleep(0.5)
@@ -180,10 +196,13 @@ class WebAgentDriver:
                         jumped = True
                         break
                 if jumped:
-                    anchor = {"count": 0, "text": ""}   # 跳到新会话页：页面上是空的
+                    # 跳到新会话页：历史基线失效、页面是空的；标记 jumped 供 gate/评分使用
+                    anchor = {"count": 0, "text": "", "jumped": True}
                 # 登记"我正在等回复"：revive 靠它避免把我的页面当成别人的一起 reload/关掉
                 self.pool.mark_busy(group, name, page)
                 try:
+                    # Q3 ②：进入评分前先确认新容器出现（jumped 直接放行，旧基线无意义）
+                    await self._wait_new_assistant_gate(page, anchor)
                     await self._wait_reply(page, anchor)
                 finally:
                     self.pool.mark_idle(group, name)
@@ -192,6 +211,10 @@ class WebAgentDriver:
                 return text
             except GroupBlocked:
                 raise  # CF 冷却期：重试无意义，快速失败（已在 browser/pool.py 定义）
+            except SendAckTimeout:
+                raise  # 可能已提交但不确认，绝不在 revive 循环里重发
+            except NewContainerTimeout:
+                raise  # 消息很可能已提交，绝不在 revive 循环里重发
             except AgentRuntimeError:
                 # 已经是分类好的（RecoverableError / SelectorBroken）——raise 给 orchestrator
                 raise
@@ -622,10 +645,14 @@ class WebAgentDriver:
         t = cls._SR_PREFIX_RE.sub("", t)
         return t.strip()
 
-    async def _last_nonempty_text(self, page: Page) -> str:
+    async def _last_nonempty_text(self, page: Page, min_index: int = 0) -> str:
         blocks = page.locator(self.adapter.assistant_selectors[0])
         count = await blocks.count()
-        for i in range(count - 1, max(-1, count - 15), -1):
+        # Q3 ②：只扫 index >= min_index 的块（发送后新容器 index = 发送前 count）。
+        # 杜绝倒序扫到上一轮末块被误当成"新回复"开始计分（qwen 300s 超时的根因）。
+        # jumped 场景 min_index=0，退化为原行为。
+        lo = max(min_index, count - 15)
+        for i in range(count - 1, lo - 1, -1):
             el = blocks.nth(i)
             try:
                 if not await el.is_visible():
@@ -873,23 +900,75 @@ class WebAgentDriver:
             except RuntimeError:
                 await page.keyboard.press(self.adapter.send_key)
 
-            # 3 判据发送确认（原有的 3.5s 窗口）。
-            # 第 3 判据改用指纹：块数涨 OR 末块文本变化（count>baseline 在 hydration 期同样不可靠）
-            for _ in range(7):
-                await asyncio.sleep(0.5)
-                content = await self._read_back(page, box)
-                if not content or (page.url or "") != url_before:
-                    return
-                try:
-                    if await self._count_assistant_blocks(page) > anchor_count:
-                        return
-                except Exception:
-                    pass
-                txt = await self._last_nonempty_text(page)
-                if txt and txt.strip() != anchor_text:
-                    return
-            print(f"[driver] {self.adapter.name} attempt={attempt+1}/3 发送未生效，重试")
+            # Q3 ① send-ack：发送后确认"消息已提交"再返回。
+            # 双信号（皆成立才确认）：输入框被清空（read-back 为空）AND
+            #   （出现了新 assistant 容器 OR 本轮回跳到新会话页 jumped）。
+            # 单独"输入框清空"不可信——tiptap/React 重渲染有短暂窗口，
+            # 误判重发 = 重复提问，比 300s 超时更严重，所以绝不单信号确认。
+            # 15s 未确认 → 抛 SendAckTimeout：消息可能已提交但不确认，上层不应自动重发。
+            jumped = bool(anchor.get("jumped")) if anchor else False
+            acked = await self._wait_send_ack(page, anchor_count, jumped=jumped, timeout_ms=15000)
+            if not acked:
+                raise SendAckTimeout(
+                    f"[{self.adapter.name}] send-ack 未确认（15s 内输入框未清空或新容器未出现，"
+                    f"可能已提交但不确认，勿自动重发）"
+                )
+            return
         raise RuntimeError(f"[{self.adapter.name}] 消息发送失败（write-read-back + 发送确认 3 次重试全未通过）")
+
+    # ---------- Q3 ①② send-ack + 新容器 gate（ChatGPT 第7轮建议） ----------
+    async def _wait_send_ack(self, page: Page, anchor_count: int,
+                             jumped: bool = False, timeout_ms: int = 15000) -> bool:
+        """Q3 ①：发送后确认消息已提交。
+
+        双信号（皆成立才确认）：输入框被清空（read-back 为空）AND
+        （出现了新 assistant 容器 OR 本轮回跳到新会话页 jumped）。
+        单独"输入框清空"不可信——tiptap/React 重渲染有短暂窗口，误判会触发重复提问。
+        每 poll 重新定位输入框（不持有跨重渲染的 handle）。
+        超时（默认 15s）返回 False，由调用方抛 SendAckTimeout。
+        """
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < deadline:
+            try:
+                current_box = await self._locate(
+                    page, self.adapter.input_selectors, timeout=500, editable=True
+                )
+                content = await self._read_back(page, current_box)
+                box_empty = not (content or "").strip()
+            except Exception:
+                box_empty = False
+            try:
+                new_assistant = (await self._count_assistant_blocks(page)) > anchor_count
+            except Exception:
+                new_assistant = False
+            if box_empty and (new_assistant or jumped):
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def _wait_new_assistant_gate(self, page: Page, anchor: dict,
+                                       timeout_ms: int = 30000) -> None:
+        """Q3 ②：进入评分前先确认"这一轮的新 assistant 容器已出现"（count 从 baseline 涨到 +1）。
+
+        放在 _wait_reply 之前，职责边界最干净（_send 只管提交确认，_wait_reply 只管生成等待）。
+        jumped 场景 anchor 被重置为 count:0，"N→N+1" 语义失效，直接放行（旧基线已无意义）。
+        超时 → 抛 NewContainerTimeout（消息很可能已提交，勿自动重发）。
+        """
+        if anchor.get("jumped"):
+            return
+        baseline = int(anchor.get("count", 0))
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < deadline:
+            try:
+                current = await self._count_assistant_blocks(page)
+            except Exception:
+                current = 0
+            if current > baseline:
+                return
+            await asyncio.sleep(0.5)
+        raise NewContainerTimeout(
+            f"[{self.adapter.name}] assistant_new_container_timeout: baseline={baseline}"
+        )
 
     # ---------- 等待回复 ----------
     async def _wait_reply(self, page: Page, anchor: dict):
@@ -935,6 +1014,9 @@ class WebAgentDriver:
         w_text = 0.05        # len(text)>20 的佐证加分（不进分母，见下方 D 段说明）
 
         anchor_text = (anchor.get("text") or "").strip()
+        # Q3 ②：发送前 assistant 容器数；新回复容器 index = baseline。
+        # 评分只扫 index >= baseline 的块，杜绝倒序扫到上一轮末块被当"新回复"（qwen 根因）。
+        baseline = int(anchor.get("count", 0))
         saw_stream = False          # 是否真的观察到过"生成中"状态
         last_text, stable_since = "", None
         observe_since = None    # 观察带（0.70~0.90）进入时刻
@@ -969,7 +1051,7 @@ class WebAgentDriver:
                     anchor_text = ""
 
             # B. 指纹判据 —— 没有新文本就啥也不评
-            text = await self._last_nonempty_text(page)
+            text = await self._last_nonempty_text(page, baseline)
             if not (text and text != anchor_text):
                 await asyncio.sleep(self.poll_ms / 1000)
                 continue
@@ -1044,7 +1126,7 @@ class WebAgentDriver:
             # E2. 达标 → grace + hash 二次校验
             if conf >= pol["done_conf"]:
                 await asyncio.sleep(pol["grace_ms"] / 1000)
-                verify = await self._last_nonempty_text(page)
+                verify = await self._last_nonempty_text(page, baseline)
                 if self._norm_hash(verify) == self._norm_hash(text):
                     # 【第 2 轮全员咨询 · qwen / deepseek 一致指出】
                     # "文本 N 秒不变" 只说明**没在写了**，不说明**写完了**。
@@ -1086,7 +1168,7 @@ class WebAgentDriver:
                     observe_since = time.time()
                 elif (time.time() - observe_since) * 1000 >= pol["observe_grace_ms"]:
                     await asyncio.sleep(pol["grace_ms"] / 1000)
-                    verify = await self._last_nonempty_text(page)
+                    verify = await self._last_nonempty_text(page, baseline)
                     if self._norm_hash(verify) == self._norm_hash(text):
                         # 同 E2：观察带放行前也要过结构完整性这一关
                         sc_ok, sc_why = structural_complete(verify)
