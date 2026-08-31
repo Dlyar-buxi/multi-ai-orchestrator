@@ -21,6 +21,8 @@ from playwright.async_api import async_playwright, BrowserContext, Page
 from agents.registry import Adapter
 from .profile_mgr import ProfileManager, default_manager
 from .guard import HealthMonitor, detect_cloudflare, CloudflareChallenge
+# 统一结构化事件日志（ChatGPT 第5轮 Q4 插队项）：revive 各步升级状态机 emit
+from core.observability import emit as obs_emit
 
 STATE_PATH = str((Path(__file__).resolve().parent.parent / "state" / "session_urls.json"))
 
@@ -403,6 +405,7 @@ class BrowserPool:
                     try:
                         await probe_target.evaluate("() => document.title", timeout=5000)
                         print(f"[pool] revive({name}) step① reload OK（{reloaded} 页）")
+                        obs_emit(name, "REVIVE", "STEP1_RELOAD_OK", reason=f"{reloaded} 页")
                         return True
                     except Exception:
                         pass
@@ -415,6 +418,8 @@ class BrowserPool:
             print(f"[pool] revive({name}) **放弃整组重启**：{', '.join(others)} 正在等回复，"
                   f"关 context 会把他们一起干掉（2026-08-31 事故：doubao 一家失败"
                   f"拖垮 qwen/yuanbao/chatglm 三家）。本次只做单页自救。")
+            obs_emit(name, "REVIVE", "GAVE_UP_BUSY_OTHERS",
+                     reason=f"放弃整组重启: {others}")
             # 单页自救：把 culprit 自己的页面 reload 一次就收工。
             # 整组真坏了的话，HealthMonitor 会在所有人都空闲后（note_activity 窗口过期）
             # 用 force=True 重来，不会漏掉。
@@ -439,6 +444,7 @@ class BrowserPool:
                     return
             else:
                 await self._launch_group(name)
+                obs_emit(name, "REVIVE", "STEP2_CONTEXT_RESTART")
                 return
         except Exception as e:
             print(f"[pool] revive({name}) step② context restart fail: {type(e).__name__}: {e}")
@@ -455,12 +461,14 @@ class BrowserPool:
             else:
                 await self._launch_group(name)
             print(f"[pool] revive({name}) step③ rollback OK（cookie 需要调用方重新注入）")
+            obs_emit(name, "REVIVE", "STEP3_ROLLBACK_OK")
             return
         except Exception as e:
             print(f"[pool] revive({name}) step③ rollback fail: {e}")
 
         # ④ 兜底：杀进程清锁
         print(f"[pool] revive({name}) step④ force clean…")
+        obs_emit(name, "REVIVE", "STEP4_FORCE_CLEAN")
         try:
             import psutil  # type: ignore
             for p in psutil.process_iter(["pid", "name"]):

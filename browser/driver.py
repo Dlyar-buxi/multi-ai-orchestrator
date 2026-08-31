@@ -26,6 +26,8 @@ from browser import block_detector
 from core.models import ReplyState
 # 结构完整性校验（第 2 轮全员咨询：判"说完了"不能只看 DOM 稳定）
 from core.reply_validator import structural_complete
+# 统一结构化事件日志（ChatGPT 第5轮 Q4 插队项）：qwen 超时路径 emit
+from core.observability import emit as obs_emit
 # 顶层 import，不要写成函数体内 inline import ——
 # 【踩坑】inline import 在模块加载时不执行，py_compile / import 都是假绿，
 # 只有真正跑到那行才会暴露 ImportError。
@@ -908,6 +910,9 @@ class WebAgentDriver:
 
             await asyncio.sleep(self.poll_ms / 1000)
         diag = await self._wait_diag(page, anchor_text)
+        # 可观测性契约（ChatGPT 第5轮 Q4）：超时是 300s 级高代价事件，结构化留痕便于归因
+        obs_emit(self.adapter.name, "WAIT_REPLY", "TIMEOUT",
+                 reason=(diag or "")[:300], elapsed_ms=self.reply_timeout * 1000)
         raise TimeoutError(
             f"[{self.adapter.name}] 等待回复超时({timeout}s)"
             f"，末次评分={getattr(self, 'last_reply_state', None)}\n"
