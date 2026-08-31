@@ -23,6 +23,8 @@ from .profile_mgr import ProfileManager, default_manager
 from .guard import HealthMonitor, detect_cloudflare, CloudflareChallenge
 # 统一结构化事件日志（ChatGPT 第5轮 Q4 插队项）：revive 各步升级状态机 emit
 from core.observability import emit as obs_emit
+# 代理双级健康检查（ChatGPT 第9轮优先级 d）：TCP 探活 + HTTP 真连通，根治「端口可连但转发死」假活
+from core.proxy_health import wait_proxy_healthy, ProxyHealthResult, DEFAULT_HTTP_TARGET
 
 STATE_PATH = str((Path(__file__).resolve().parent.parent / "state" / "session_urls.json"))
 
@@ -31,19 +33,6 @@ CF_COOLDOWN_SEC = 900  # ChatGPT 建议：CF 挑战出现后整组下线 15 分�
 
 class GroupBlocked(RuntimeError):
     """组处于 CF 冷却期等不可用状态。driver 收到后不做无谓重试，直接上抛。"""
-
-
-def _proxy_reachable(server: str, timeout: float = 3.0) -> bool:
-    """socks5://127.0.0.1:1080 → TCP 探测端口是否可连"""
-    import socket
-    from urllib.parse import urlparse
-    try:
-        u = urlparse(server)
-        host, port = u.hostname or "127.0.0.1", u.port or 1080
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except Exception:
-        return False
 
 
 class BrowserPool:
@@ -202,14 +191,29 @@ class BrowserPool:
 
         # ChatGPT 建议：socks5 断开时【不要 fallback 直连】（IP 变化会触发 CF 重挑战+登录异常），
         # 而是 pause 组并每 60s 探测代理，恢复后再启动（最长等 30 分钟）。
-        if g["proxy"] and not _proxy_reachable(g["proxy"]):
-            deadline = time.time() + 1800
-            print(f"[pool] group={name} 代理 {g['proxy']} 不可达，每 60s 探测等待恢复…")
-            while time.time() < deadline and not _proxy_reachable(g["proxy"]):
-                await asyncio.sleep(60)
-            if not _proxy_reachable(g["proxy"]):
-                raise RuntimeError(f"代理 {g['proxy']} 30 分钟未恢复，放弃启动组 {name}")
-            print(f"[pool] group={name} 代理已恢复，继续启动")
+        # 优先级 d 升级为双级健康检查：TCP 探活 + 经代理真实请求目标，连「端口在但转发死」
+        # 的假活也能在启动前暴露，避免启动后才在「模型无响应」处踩坑浪费整轮。
+        if g["proxy"]:
+            http_targets = g.get("http_targets")
+            if not http_targets:
+                http_targets = [g.get("http_target") or DEFAULT_HTTP_TARGET]
+
+            def _on_unhealthy(h: ProxyHealthResult):
+                print(f"[pool] group={name} 代理尚未健康（{h.level}）："
+                      f"{h.tcp_error or h.http_error}；60s 后重试…")
+
+            try:
+                h = await wait_proxy_healthy(
+                    g["proxy"], http_targets=http_targets, on_status=_on_unhealthy,
+                )
+            except Exception as e:  # 探活自身异常不能连累启动流程
+                h = ProxyHealthResult(proxy=g["proxy"], tcp_error=f"check error: {e}")
+            if not h.healthy:
+                raise RuntimeError(
+                    f"代理 {g['proxy']} 30 分钟未恢复（{h.level}："
+                    f"{h.tcp_error or h.http_error}），放弃启动组 {name}"
+                )
+            print(f"[pool] group={name} 代理双级健康，继续启动（{h.detail()}）")
 
         # 等旧进程释放 profile 锁（防 delayedStartupPromise 竞态）
         await asyncio.to_thread(self._wait_profile_unlocked, profile_path)
