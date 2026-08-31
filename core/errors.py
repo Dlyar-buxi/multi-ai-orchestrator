@@ -54,8 +54,10 @@ class ProxyDownError(RecoverableError):
 
 @dataclass
 class CloudflareChallenge(RecoverableError):
-    """站点滑块 / Turnstile 拦截——orchestrator 应 `pause_for_human`；
-    `retryable=False`（单次 ack 没意义，需人工过滑块后重启）。"""
+    """站点滑块 / Turnstile 拦截——orchestrator 应 `pause_for_human`（人工暂停）；
+    `retryable=False`（单次 ack 没意义，需人工过滑块后重启）。
+    `action="manual_required"` 提示上层必须等用户手动过验证，不要静默重试。"""
+    action: str = "manual_required"
     retryable: bool = False
 
 

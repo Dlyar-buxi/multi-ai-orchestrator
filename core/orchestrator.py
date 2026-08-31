@@ -1,14 +1,19 @@
 """编排器：单发 / 广播 / 辩论 / 流水线 四种协作模式"""
 import asyncio
 import json
+import sys
+import threading
 import time
+from pathlib import Path
 
 from agents.registry import Registry
 from browser.driver import WebAgentDriver
 from browser.pool import BrowserPool
 from core.aggregator import summarize
 from core.concurrency import group_concurrent
+from core.errors import CloudflareChallenge
 from core.models import Reply, SessionLog
+from core.observability import emit as obs_emit
 from core.pipeline import PipelineEngine
 from local_llm.cloud_client import CloudClient
 from local_llm.ollama_client import OllamaClient
@@ -47,17 +52,93 @@ class Orchestrator:
         return WebAgentDriver(self.pool, self.registry.get(name), self.settings)
 
     async def ask_one(self, name: str, prompt: str) -> Reply:
-        """单发；带 prompt 长度摘要记录到会话日志。同一命令内复用 driver → 无需关页面。"""
+        """单发；带 prompt 长度摘要记录到会话日志。同一命令内复用 driver → 无需关页面。
+
+        优先级 c：driver.ask 抛 CloudflareChallenge（CF 滑块/Turnstile 拦截，action="manual_required"）
+        时，不静默吞成失败——进入人工暂停循环：打开的浏览器窗口停在验证页，等用户手动过验证后
+        给信号（终端 ENTER 或写 state/cf_{name}.cleared），清整组 CF 冷却，重试最多 2 次；
+        仍过不了则降级为失败 Reply 跳过该 agent（不阻塞整轮）。
+        """
         r = Reply(agent=name, prompt=prompt[:200] + ("..." if len(prompt) > 200 else ""))
         t0 = time.time()
-        try:
-            r.text = await self._driver(name).ask(prompt)
-            r.ok = True
-        except Exception as e:
-            r.error = f"{type(e).__name__}: {e}"
+        max_cf_pauses = 2
+        for attempt in range(max_cf_pauses + 1):
+            try:
+                r.text = await self._driver(name).ask(prompt)
+                r.ok = True
+                break
+            except CloudflareChallenge as cf:
+                if attempt >= max_cf_pauses:
+                    # 重试耗尽仍被拦：降级为失败 Reply（本轮该 agent 跳过），不无限阻塞
+                    r.error = f"{type(cf).__name__}: {cf}（人工验证仍未能通过，本轮跳过）"
+                    break
+                await self._pause_for_human(name, cf)
+                # 用户已手动过验证 → 解除整组 CF 冷却，允许重试时 ensure_page 重新检测
+                group = getattr(cf, "group", None)
+                if group:
+                    self.pool.clear_cf_cooldown(group)
+                # 循环重试：driver.ask 会重新 ensure_page → _check_cf 复查是否已放行
+                continue
+            except Exception as e:
+                r.error = f"{type(e).__name__}: {e}"
+                break
         r.elapsed = round(time.time() - t0, 1)
         self.log.write_reply(r)
         return r
+
+    async def _pause_for_human(self, name: str, cf: CloudflareChallenge) -> None:
+        """CF 人工暂停：打印提示，等用户在浏览器窗口过验证后给信号。
+
+        信号支持两种（任一即放行）：
+          ① 终端按 ENTER（交互 stdin 可用时）；
+          ② 外部进程写入哨兵文件 `state/cf_{name}.cleared`（适配 stdout 被管道接管、
+             input() 会 EOFError 的非交互场景）。
+
+        带 600s 超时轮询：超时后回到 ask_one 循环，由 max_cf_pauses 决定是否再等或降级。
+        input() 放到后台 daemon 线程跑，避免阻塞事件循环；管道下 EOFError 直接忽略本 tick。
+        """
+        sentinel = Path("state") / f"cf_{name}.cleared"
+        try:
+            sentinel.unlink(missing_ok=True)
+        except Exception:
+            pass
+        sys.stderr.write(
+            f"\n⚠️  {name} 站点需要人工验证（Cloudflare Turnstile / 滑块）。\n"
+            f"   浏览器窗口已打开并停留在验证页，请在窗口里完成验证。\n"
+            f"   完成后：在终端按 ENTER，或执行  echo > state/cf_{name}.cleared\n"
+            f"   正在等待信号…（超时 600s 后自动重试）\n"
+        )
+        sys.stderr.flush()
+        obs_emit(name, "CF", "PAUSE_FOR_HUMAN", attempt=0, reason=str(cf))
+
+        _enter_flag = {"done": False}
+
+        def _wait_enter():
+            try:
+                input("完成验证后按 ENTER 继续（或直接放行）: ")
+                _enter_flag["done"] = True
+            except EOFError:
+                pass  # 非交互管道：input 立即 EOF，忽略本线程
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_wait_enter, daemon=True)
+        t.start()
+
+        deadline = time.time() + 600
+        while time.time() < deadline:
+            if _enter_flag["done"] or sentinel.exists():
+                try:
+                    sentinel.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                sys.stderr.write("✓ 收到人工验证放行信号，继续。\n")
+                sys.stderr.flush()
+                return
+            await asyncio.sleep(1.0)
+        # 超时：回到 ask_one 循环，由 max_cf_pauses 决定是否再等或降级
+        sys.stderr.write("⏱  人工验证等待超时，返回重试判定。\n")
+        sys.stderr.flush()
 
     async def broadcast(self, prompt: str, names: list[str] | None = None) -> dict[str, Reply]:
         """同一问题发给多个网页模型 —— **组内串行、组间并行**。

@@ -20,7 +20,9 @@ from playwright.async_api import async_playwright, BrowserContext, Page
 
 from agents.registry import Adapter
 from .profile_mgr import ProfileManager, default_manager
-from .guard import HealthMonitor, detect_cloudflare, CloudflareChallenge
+from .guard import HealthMonitor, detect_cloudflare
+# 统一异常：CloudflareChallenge 只保留 core.errors 版（guard.py 的重复类已删除，见优先级 c）
+from core.errors import CloudflareChallenge
 # 统一结构化事件日志（ChatGPT 第5轮 Q4 插队项）：revive 各步升级状态机 emit
 from core.observability import emit as obs_emit
 # 代理双级健康检查（ChatGPT 第9轮优先级 d）：TCP 探活 + HTTP 真连通，根治「端口可连但转发死」假活
@@ -537,10 +539,18 @@ class BrowserPool:
             return None
         return None
 
-    async def _check_cf(self, page: Page):
-        """任何 goto 之后统一检测 CF（ChatGPT P1 建议）。命中则等你手动过。
-        上限 10 分钟；超时 → 整组下线 15 分钟（GROUP_CF_BLOCKED，避免反复撞 CF 评分）；
-        页面死亡立即返回（交给 driver 的升级恢复流程处理）。"""
+    async def _check_cf(self, page: Page, adapter=None, grace_sec: float = 30.0):
+        """任何 goto 之后统一检测 CF（ChatGPT P1 建议）。
+
+        优先级 c 行为（不再静默轮询 10 分钟）：
+        - 命中后先给 ≤30s「秒过」宽限：CF 有时加载瞬间就放行的，宽限内自动通过则直接返回；
+        - 宽限内仍未通过 → 标记**整组冷却**（CF_COOLDOWN_SEC，避免同组其它 agent 反复撞 CF 评分）
+          并立即 raise core.errors.CloudflareChallenge（带 agent/group，action="manual_required"），
+          交给 orchestrator.ask_one 做人工暂停（打开浏览器等你过验证）。
+        - 用户手动过完验证后，orchestrator 调 clear_cf_cooldown 解除整组冷却并重试；
+          ensure_page 入口的 GroupBlocked 检查在此期间让同组其它 agent 快速失败，不重复弹暂停。
+        - 页面死亡立即返回（交给 driver 的升级恢复流程处理）。
+        """
         try:
             await asyncio.sleep(1.5)  # 等 CF 重定向/iframe 插入
             hit = await detect_cloudflare(page)
@@ -548,26 +558,35 @@ class BrowserPool:
             hit = None
         if hit is None:
             return
-        import sys
-        deadline = time.time() + 600  # 最多等 10 分钟
-        sys.stderr.write(
-            f"\n\n⚠️  [Cloudflare 检测] {hit}\n"
-            f"请在弹出的浏览器窗口里手动完成 Turnstile/滑块验证，通过后自动继续（最多等 10 分钟）。\n\n"
-        )
-        sys.stderr.flush()
-        while time.time() < deadline:
-            await asyncio.sleep(5)
+        # ≤30s 自动通过宽限：CF 有时 1~2s 内秒过（站点刚加载的瞬时校验）
+        grace = float(grace_sec)
+        g_deadline = time.time() + grace
+        while time.time() < g_deadline:
+            await asyncio.sleep(3)
             try:
                 if page.is_closed():
                     return  # 页面死了，交给上层升级恢复
                 if await detect_cloudflare(page) is None:
-                    return  # 已通过
+                    return  # 已自动通过（秒过）
             except Exception:
                 return
-        # 等待超时 → 整组冷却 15 分钟
-        group = next((n for n, ctx in self.contexts.items() if ctx is page.context), None) or "?"
+        # 宽限内未自动通过 → 标记整组冷却 + 抛人工暂停信号（orchestrator 接）
+        group = adapter.group if adapter is not None else (
+            next((n for n, ctx in self.contexts.items() if ctx is page.context), None) or "?"
+        )
         self._cf_blocked_until[group] = time.time() + CF_COOLDOWN_SEC
-        print(f"[pool] CF 等待超时(600s)：组 {group} 进入 15 分钟冷却（GROUP_CF_BLOCKED）")
+        raise CloudflareChallenge(
+            message=hit,
+            agent=getattr(adapter, "name", None),
+            group=group,
+            retryable=False,
+            action="manual_required",
+        )
+
+    def clear_cf_cooldown(self, group: str) -> None:
+        """人工过完 CF 验证后，由 orchestrator.ask_one 调用来解除整组冷却，允许重试。
+        无该 group 记录时静默 no-op。"""
+        self._cf_blocked_until.pop(group, None)
 
     # 没有 ready_function 的站点用这个兜底：页面得真的渲染出东西（有输入框，或有实质正文）
     _GENERIC_READY_JS = """() => {
@@ -615,7 +634,7 @@ class BrowserPool:
             try:
                 await page.goto(page.url or adapter.url, timeout=self.nav_timeout)
                 await asyncio.sleep(2.0)
-                await self._check_cf(page)
+                await self._check_cf(page, adapter)
             except CloudflareChallenge:
                 raise
             except Exception:
@@ -634,7 +653,7 @@ class BrowserPool:
                 await page.goto(resume, timeout=self.nav_timeout)
                 # 优先等页面真就绪（ready_function / 通用 ready），避免盲目 sleep(2.5) 返回还没加载完的会话
                 await self._page_ready(page, adapter, timeout=8.0)
-                await self._check_cf(page)
+                await self._check_cf(page, adapter)
                 return page
             except CloudflareChallenge:
                 raise
@@ -649,9 +668,9 @@ class BrowserPool:
             raise
         except Exception:
             # 首次 goto 超时也让 CF 先跑一轮看是不是被拦
-            await self._check_cf(page)
+            await self._check_cf(page, adapter)
         if new_page:
-            await self._check_cf(page)
+            await self._check_cf(page, adapter)
         return page
 
     async def stop(self):

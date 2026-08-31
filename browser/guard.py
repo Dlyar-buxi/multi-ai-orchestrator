@@ -7,8 +7,9 @@
 
     detect_cloudflare(page) -> str | None
         返回命中的原因说明（CF iframe / turnstile / 关键词 / Just a moment title / challenge url），
-        没命中返回 None。driver/ensure_page 在任何跳转后都要调一次，
-        命中则抛 CloudflareChallenge（上层可以停住请你手动过滑块）。
+        没命中返回 None。它**只检测、不抛异常**；命中后由 browser/pool._check_cf 抛
+        core.errors.CloudflareChallenge（带 agent/group，action="manual_required"），
+        交给 orchestrator 做人工暂停（不要静默重试）。
 
     process_alive(pid) -> bool  （psutil 包装，ChatGPT P0 Firefox 进程级监控）
 """
@@ -43,10 +44,6 @@ _CF_WORDS = (
 )
 _CF_TITLE = ("Just a moment", "稍等", "验证你是真人")
 _CF_URL_HINT = ("/challenge", "/cdn-cgi/", "challenges.cloudflare")
-
-
-class CloudflareChallenge(RuntimeError):
-    """检测到 Cloudflare 人机验证后抛出。上层可暂停并打印提示。"""
 
 
 async def detect_cloudflare(page) -> str | None:
