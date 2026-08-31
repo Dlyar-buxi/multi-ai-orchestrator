@@ -125,16 +125,28 @@ class Orchestrator:
         t = threading.Thread(target=_wait_enter, daemon=True)
         t.start()
 
+        challenge_start = time.time()  # 哨兵新鲜度基线：只接受本次 challenge 之后新建/修改的哨兵文件
         deadline = time.time() + 600
         while time.time() < deadline:
-            if _enter_flag["done"] or sentinel.exists():
+            if _enter_flag["done"]:
+                sys.stderr.write("✓ 收到终端 ENTER 放行信号，继续。\n")
+                sys.stderr.flush()
+                return
+            if sentinel.exists():
+                # 防旧哨兵残留（ChatGPT 20260831-2037 指出）：只接受 mtime >= 本次 challenge
+                # 开始的哨兵文件；否则视为过期残留，清掉不留坑。
+                try:
+                    if sentinel.stat().st_mtime >= challenge_start:
+                        sentinel.unlink(missing_ok=True)  # 消费后删除，避免下次误放行
+                        sys.stderr.write("✓ 收到哨兵文件放行信号，继续。\n")
+                        sys.stderr.flush()
+                        return
+                except OSError:
+                    pass
                 try:
                     sentinel.unlink(missing_ok=True)
                 except Exception:
                     pass
-                sys.stderr.write("✓ 收到人工验证放行信号，继续。\n")
-                sys.stderr.flush()
-                return
             await asyncio.sleep(1.0)
         # 超时：回到 ask_one 循环，由 max_cf_pauses 决定是否再等或降级
         sys.stderr.write("⏱  人工验证等待超时，返回重试判定。\n")

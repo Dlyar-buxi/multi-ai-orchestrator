@@ -558,16 +558,23 @@ class BrowserPool:
             hit = None
         if hit is None:
             return
-        # ≤30s 自动通过宽限：CF 有时 1~2s 内秒过（站点刚加载的瞬时校验）
+        # ≤30s 自动通过宽限：CF 有时 1~2s 内秒过（站点刚加载的瞬时校验）。
+        # 要求「连续两次」探测均消失才放行（ChatGPT 20260831-2037）：避免单次巧合
+        # （CF DOM 暂时消失但页面仍在跳转/验证中）误判为已通过。
         grace = float(grace_sec)
         g_deadline = time.time() + grace
+        consecutive_clear = 0
         while time.time() < g_deadline:
             await asyncio.sleep(3)
             try:
                 if page.is_closed():
                     return  # 页面死了，交给上层升级恢复
                 if await detect_cloudflare(page) is None:
-                    return  # 已自动通过（秒过）
+                    consecutive_clear += 1
+                    if consecutive_clear >= 2:
+                        return  # 连续两次探测均消失 → 真秒过
+                else:
+                    consecutive_clear = 0
             except Exception:
                 return
         # 宽限内未自动通过 → 标记整组冷却 + 抛人工暂停信号（orchestrator 接）
