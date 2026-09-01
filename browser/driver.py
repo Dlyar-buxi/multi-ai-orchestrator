@@ -829,6 +829,40 @@ class WebAgentDriver:
         except Exception:
             return ""
 
+    _ZERO_WIDTH = "\u200b\u200c\u200d\ufeff"
+    _NBSP = "\u00a0"
+
+    @staticmethod
+    def _normalize_input_text(s: str) -> str:
+        """contenteditable 空判定前的文本归一化：去零宽字符 + NBSP→空格 + 折叠空白。"""
+        if not s:
+            return ""
+        for ch in WebAgentDriver._ZERO_WIDTH:
+            s = s.replace(ch, "")
+        s = s.replace(WebAgentDriver._NBSP, " ")
+        return " ".join(s.split()).strip()
+
+    async def _box_is_empty(self, box: Locator) -> bool:
+        """contenteditable / ProseMirror 输入框是否真的为空。
+
+        R10 #1 根因 (a)：单纯读 innerText 会被 ProseMirror 残留的 `<br>` / 零宽节点骗成非空 →
+        send-ack 的 box_clear 信号误判 False → 与 new_assistant 的 AND 永远不成立 → 误拒 SendAckTimeout。
+        这里 clone 后**剥掉所有 <br>** 再读 textContent，配合 `_normalize_input_text` 去零宽/折叠空白。
+        """
+        if box is None:
+            return True
+        try:
+            raw = await box.evaluate(
+                """el => {
+                    const clone = el.cloneNode(true);
+                    clone.querySelectorAll('br').forEach(x => x.remove());
+                    return clone.textContent || '';
+                }"""
+            )
+        except Exception:
+            return False
+        return WebAgentDriver._normalize_input_text(raw or "") == ""
+
     async def _clear_box(self, page: Page, box: Locator):
         """ChatGPT P1 建议 tiptap/ProseMirror 清空套路：Ctrl+A → Backspace。
         textarea 兼容使用同一套路。"""
@@ -946,12 +980,9 @@ class WebAgentDriver:
             except RuntimeError:
                 await page.keyboard.press(self.adapter.send_key)
 
-            # Q3 ① send-ack：发送后确认"消息已提交"再返回。
-            # 双信号（皆成立才确认）：输入框被清空（read-back 为空）AND
-            #   （出现了新 assistant 容器 OR 本轮回跳到新会话页 jumped）。
-            # 单独"输入框清空"不可信——tiptap/React 重渲染有短暂窗口，
-            # 误判重发 = 重复提问，比 300s 超时更严重，所以绝不单信号确认。
-            # 15s 未确认 → 抛 SendAckTimeout：消息可能已提交但不确认，上层不应自动重发。
+            # Q3 ① send-ack：发送后确认"消息已提交"再返回（R10 #1：任一可信信号 OR 即放行）。
+            # 优先级：新 message-id 差集(恰好1个) > 新 assistant 容器数增加 > 输入框清空(弱) > jumped 直接放行。
+            # 15s 内任一信号亮 → 确认；全无 → 抛 SendAckTimeout（消息可能已提交但不确认，上层勿自动重发）。
             jumped = bool(anchor.get("jumped")) if anchor else False
             acked = await self._wait_send_ack(
                 page, anchor_count, jumped=jumped,
@@ -969,50 +1000,53 @@ class WebAgentDriver:
     async def _wait_send_ack(self, page: Page, anchor_count: int,
                              jumped: bool = False, timeout_ms: int = 15000,
                              anchor_ids: set[str] | None = None) -> bool:
-        """Q3 ①：发送后确认消息已提交。
+        """Q3 ①：发送后确认消息已提交（R10 #1 裁决：任一可信信号 OR 即放行，不再双信号 AND）。
 
-        双信号（皆成立才确认）：输入框被清空（read-back 为空）AND
-        （出现了新 assistant 容器 OR 本轮回跳到新会话页 jumped）。
-        单独"输入框清空"不可信——tiptap/React 重渲染有短暂窗口，误判会触发重复提问。
+        优先级（任一成立即 ACK，不再要求同时成立）：
+          ① 新 message-id 差集**恰好 1 个**（发送前集合没出现过的 id = 本次发送已落库，最强、抗 DOM 重排）
+          ② 新 assistant 容器数增加（无 message-id 站点 / 差集歧义时的兜底）
+          ③ 输入框真正清空（contenteditable ghost 已修，见 `_box_is_empty`；弱信号，只证"发送动作发生"）
+          + jumped（回跳新会话页）直接放行。
         每 poll 重新定位输入框（不持有跨重渲染的 handle）。
-        超时（默认 15s）返回 False，由调用方抛 SendAckTimeout。
+        超时（默认 15s）返回 False，由调用方抛 SendAckTimeout（仍语义：可能已提交但不确认，勿自动重发）。
 
-        【2026-08-31 健壮性加固 · ChatGPT 第9轮升级】
-        ①（前序）chatgpt 发送后 composer 短暂重渲染/隐藏 → `_locate` 取不到输入框 → box_empty
-          误判 False → 双信号永不成立 → 误报 SendAckTimeout。加固：记录 saw_empty（曾观察到清空），
-          确认条件放宽为 `jumped` 或 `(new_assistant AND saw_empty)`。
-        ②（本轮 · ChatGPT 第9轮）`new_assistant` 不能只靠 assistant 容器 count（DOM 重排会让旧容器
-          "看起来像新容器" → 误 ack）。升级为：优先比对"发送前 message-id 集合"与"当前 message-id 集合"
-          的差集——出现此前不存在的 id 才认 new_assistant（最强证据，抗重排）；无 id 时退化为 count。
-          saw_empty 只是发送事件链的辅助证据，绝不作为独立确认信号。
-        ③ 防重复提问强度不变：new_assistant（真实新 id）仍是硬信号；仅放宽 box_empty 的"当前必须为真"
-          为"曾为真"，避免重渲染窗口误判。SendAckTimeout 仍语义为"可能已提交但不确认，勿自动重发"。
+        【根因与修复 · R10 #1】
+        旧实现要求 `new_assistant AND saw_empty`（双信号 AND）。但 contenteditable 残留 `<br>`/零宽节点
+        会让 box_empty 误判 False（根因 a），且 assistant count 在 React reconcile 下不稳（根因 b）→
+        任一不成立即误拒绝 SendAckTimeout，而消息其实已提交。现改为**任一可信信号 OR**：message-id 差集
+        出现恰好 1 个新 id 即最强确认；count 涨 / box 清空为次弱确认；三者全无才超时。
         """
         deadline = time.monotonic() + timeout_ms / 1000.0
-        saw_empty = False
         while time.monotonic() < deadline:
+            # ① 最强：message-id 差集出现恰好 1 个新 id = 本次发送已落库（抗 DOM 重排）
+            if anchor_ids is not None:
+                try:
+                    new_ids = (await self._message_ids(page)) - anchor_ids
+                    if len(new_ids) == 1:
+                        print(f"[driver] {self.adapter.name} send-ack: 新 message-id 确认（{min(new_ids)}）")
+                        return True
+                    # len != 1（0=还没来 / >1=歧义）→ 不猜；ids 存在时 count 不可靠（React 重排会虚高），不靠 count 兜底
+                except Exception:
+                    pass
+            else:
+                # ② 无 message-id 站点：assistant 容器数增加为兜底（中确认）
+                try:
+                    if (await self._count_assistant_blocks(page)) > anchor_count:
+                        print(f"[driver] {self.adapter.name} send-ack: 新容器确认（count>{anchor_count}）")
+                        return True
+                except Exception:
+                    pass
+            # ③ 弱但可用：输入框真正清空（contenteditable ghost 已修，见 _box_is_empty）
             try:
-                current_box = await self._locate(
+                box = await self._locate(
                     page, self.adapter.input_selectors, timeout=500, editable=True
                 )
-                content = await self._read_back(page, current_box)
-                box_empty = not (content or "").strip()
+                if await self._box_is_empty(box):
+                    print(f"[driver] {self.adapter.name} send-ack: 输入框清空确认")
+                    return True
             except Exception:
-                box_empty = False
-            if box_empty:
-                saw_empty = True
-            try:
-                if anchor_ids is not None:
-                    # 优先 message-id 差集：出现发送前不存在的 id = 发送成功（最强证据，抗 DOM 重排）
-                    new_assistant = bool((await self._message_ids(page)) - anchor_ids)
-                else:
-                    # 无 id（旧页面/部分站点）退化为 count 比较
-                    new_assistant = (await self._count_assistant_blocks(page)) > anchor_count
-            except Exception:
-                new_assistant = False
+                pass
             if jumped:
-                return True
-            if new_assistant and saw_empty:
                 return True
             await asyncio.sleep(0.5)
         return False
