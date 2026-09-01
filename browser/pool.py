@@ -106,6 +106,12 @@ class BrowserPool:
         self._monitor = HealthMonitor(self, interval_sec=30)
         # stop 时是否允许覆盖 backup（异常 revive 路径 → False）
         self._clean_stop = True
+        # #223（R10 问题 3）：proxy 出口身份跟踪。配置 proxy_identity_provider(group)->str
+        # （如经代理探活取出口 IP）后，check_proxy_identity 在出口 IP 变化时返回 True，
+        # 触发 orchestrator 把该组 agent 标 SESSION_SUSPECT 并 revalidate（不修旧 cf_clearance）。
+        # 默认未配置 → check_proxy_identity 恒 False（不误触发）。
+        self.proxy_identity_provider = None
+        self._proxy_identity: dict[str, str] = {}
 
     # ---------- 会话记忆（委托 SessionManager；轮换/阈值逻辑见 browser/session.py） ----------
     def remembered_session(self, adapter: Adapter) -> str | None:
@@ -594,6 +600,26 @@ class BrowserPool:
         """人工过完 CF 验证后，由 orchestrator.ask_one 调用来解除整组冷却，允许重试。
         无该 group 记录时静默 no-op。"""
         self._cf_blocked_until.pop(group, None)
+
+    # ---------- #223：proxy 出口身份变化检测（触发 SESSION_SUSPECT → revalidate） ----------
+    def check_proxy_identity(self, group: str) -> bool:
+        """若配置了 proxy_identity_provider，比较本次与上次出口身份；变化返回 True 并刷新记录。
+
+        出口 IP 一变（SOCKS5 代理轮换节点），旧 cf_clearance 必然失效，必须 revalidate
+        会话而非保留旧 clearance（见 core/session_state 不变量）。未配置 provider 则恒 False，
+        绝不误触发。探测自身异常也当 False（不影响正常 ask）。
+        """
+        if self.proxy_identity_provider is None:
+            return False
+        try:
+            cur = self.proxy_identity_provider(group)
+        except Exception:
+            return False
+        if not cur:
+            return False
+        prev = self._proxy_identity.get(group)
+        self._proxy_identity[group] = cur
+        return prev is not None and prev != cur
 
     # 没有 ready_function 的站点用这个兜底：页面得真的渲染出东西（有输入框，或有实质正文）
     _GENERIC_READY_JS = """() => {

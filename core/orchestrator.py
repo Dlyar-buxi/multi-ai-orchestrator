@@ -11,8 +11,9 @@ from browser.driver import WebAgentDriver
 from browser.pool import BrowserPool
 from core.aggregator import summarize
 from core.concurrency import group_concurrent
-from core.errors import CloudflareChallenge
+from core.errors import CloudflareChallenge, TargetClosedError
 from core.models import Reply, SessionLog
+from core.session_state import SessionStateTracker, HEALTHY, RECOVERING, SESSION_SUSPECT
 from core.observability import emit as obs_emit
 from core.pipeline import PipelineEngine
 from local_llm.cloud_client import CloudClient
@@ -47,6 +48,8 @@ class Orchestrator:
         else:
             self.ollama = ollama
         self.log = SessionLog(settings.get("log_file", "./logs/session.jsonl"))
+        # #223 / R10：agent 级会话状态机（TargetClosed 重建 + proxy 身份变化→revalidate 禁冒泡）
+        self._session_states = SessionStateTracker()
 
     def _driver(self, name: str) -> WebAgentDriver:
         return WebAgentDriver(self.pool, self.registry.get(name), self.settings)
@@ -58,14 +61,33 @@ class Orchestrator:
         时，不静默吞成失败——进入人工暂停循环：打开的浏览器窗口停在验证页，等用户手动过验证后
         给信号（终端 ENTER 或写 state/cf_{name}.cleared），清整组 CF 冷却，重试最多 2 次；
         仍过不了则降级为失败 Reply 跳过该 agent（不阻塞整轮）。
+
+        #223 / R10（commit C）：agent 层捕获 TargetClosedError —— 重建 context/page + revalidate，
+        **禁冒泡**（不让单个页面/context 关闭拖垮整轮 pipeline）。proxy 出口身份变化 →
+        SESSION_SUSPECT → revalidate（重新 ensure_page / 重新注入 session），**绝不修旧 cf_clearance**
+        （出口 IP 一变旧 clearance 必然失效，去"修"它只会反复撞 CF 重挑战）。
         """
         r = Reply(agent=name, prompt=prompt[:200] + ("..." if len(prompt) > 200 else ""))
         t0 = time.time()
+        group = self.registry.get(name).group
+        # #223：proxy 出口身份变化 → SESSION_SUSPECT → revalidate（重新 ensure_page，不碰旧 cf_clearance）
+        if self.pool.check_proxy_identity(group):
+            self._session_states.transition(name, "proxy_identity_change")
+            try:
+                await self.pool.revive_group(group, culprit=name)
+            except Exception:
+                pass
         max_cf_pauses = 2
         for attempt in range(max_cf_pauses + 1):
             try:
                 r.text = await self._driver(name).ask(prompt)
                 r.ok = True
+                st = self._session_states.state(name)
+                if st == RECOVERING:
+                    self._session_states.transition(name, "recovered")
+                elif st == SESSION_SUSPECT and self._session_states.recovery_action(name) == "revalidate":
+                    # proxy 身份变化→revalidate 后确认可用：标回 HEALTHY（不修旧 cf_clearance）
+                    self._session_states.transition(name, "revalidated")
                 break
             except CloudflareChallenge as cf:
                 if attempt >= max_cf_pauses:
@@ -74,10 +96,27 @@ class Orchestrator:
                     break
                 await self._pause_for_human(name, cf)
                 # 用户已手动过验证 → 解除整组 CF 冷却，允许重试时 ensure_page 重新检测
-                group = getattr(cf, "group", None)
-                if group:
-                    self.pool.clear_cf_cooldown(group)
+                g = getattr(cf, "group", None)
+                if g:
+                    self.pool.clear_cf_cooldown(g)
                 # 循环重试：driver.ask 会重新 ensure_page → _check_cf 复查是否已放行
+                continue
+            except TargetClosedError as te:
+                if attempt >= max_cf_pauses:
+                    # 重建 context/page 后仍失败：标 SESSION_SUSPECT，降级为失败 Reply，
+                    # **禁冒泡**（不 raise，不让单页关闭拖垮整轮 pipeline）
+                    self._session_states.transition(name, "revive_failed")
+                    r.error = (f"{type(te).__name__}: {te}"
+                               f"（上下文重建后仍失败，标记 SESSION_SUSPECT，本轮跳过）")
+                    r.ok = False
+                    break
+                # 重建 context/page + revalidate（driver.ask 重试会重新 ensure_page 重新校验会话）
+                self._session_states.transition(name, "target_closed")
+                try:
+                    await self.pool.revive_group(group, culprit=name)
+                except Exception:
+                    pass
+                # 循环重试：下一轮 ask 重新 ensure_page → 新 context 上重新加载会话
                 continue
             except Exception as e:
                 r.error = f"{type(e).__name__}: {e}"
