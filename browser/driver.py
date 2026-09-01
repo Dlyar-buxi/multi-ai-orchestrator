@@ -522,6 +522,22 @@ class WebAgentDriver:
         except Exception:
             return set()
 
+    async def _message_text_by_id(self, page: Page, msg_id: str) -> str:
+        """抽取**指定** data-message-id 元素的 Markdown 文本（隔离对话增长 / 其他块的 DOM 抖动）。
+
+        用于 _wait_reply 的 E0 完成判据：直接锁定发送后新出现的唯一回复块，
+        而不是扫"全局末块"，从而对话越长、其他消息的 React reconcile 越不会污染本块的稳定判定。
+        复用 _last_nonempty_text 的抽取路径（DOM→Markdown 保真），退化即空串。
+        """
+        try:
+            safe = msg_id.replace("\\", "\\\\").replace('"', '\\"')
+            loc = page.locator(f'[data-message-id="{safe}"]')
+            if not await loc.count():
+                return ""
+            return self._clean(await extract_markdown_safe(loc, loc.inner_text))
+        except Exception:
+            return ""
+
     # ---------- 回复锚点（指纹比对，替代纯 count 基线） ----------
     # 纯 count 基线在 React hydration 重挂载时会失效：SSR 先渲染 N 个节点、hydration 后
     # reconcile 变少 → 发送后的新块 count 永远追不上虚高 baseline → 假超时（ChatGPT 实测 ~50%）。
@@ -611,6 +627,12 @@ class WebAgentDriver:
             "no_signal_finish_ms": int(rp.get("no_signal_finish_ms", 8000)),
             "done_conf": float(thr.get("done", 0.90)),
             "observe_conf": float(thr.get("observe", 0.70)),
+            # E0（新增 · 根治 chatgpt 厚重/长回复对话增长 300s 超时）：
+            # 完成判据锁定到"发送后新出现的唯一 message-id 块"，稳定窗口用短值而非 15s。
+            # msg_settle_ms=新块文本稳定达此值且结构完整即完成；
+            # msg_force_ms=即便结构校验不过，稳定达此长值也兜底放行（防对话增长挂死 300s）。
+            "msg_settle_ms": int(rp.get("msg_settle_ms", 2500)),
+            "msg_force_ms": int(rp.get("msg_force_ms", 8000)),
         }
 
     def _stability_limit(self, chars: int, pol: dict) -> int:
@@ -1104,6 +1126,12 @@ class WebAgentDriver:
         → 0.70~0.90：观察带，hash 持续不变达 8s 也结束（防某信号在该站点永不出现）
         → < 0.70：继续等
         另有强制兜底：文本稳定达 3 倍阈值（≥15s）直接结束，防 selector 全失效时挂死 300s。
+        **E0（新增，message-id 站点首要路径）**：若发送前采集过 message-id 集合，则锁定发送后
+        新出现的唯一 message-id 块，只盯该块"文本稳定(默认 2.5s) + 生成指示消失"完成——对话增长 /
+        其他块 DOM 抖动不再污染本块判定，根治 chatgpt 厚重/长回复 300s 超时真 bug。
+        **E1（进度感知 settle · 无信号站点）**：无可靠生成态信号（stop/stream 选择器空或失效）时，
+        2.5s 停顿不算完成，必须等到 no_signal_finish_ms(默认 8s) 无增长窗口，否则长文中途停顿被截断
+        （qwen/deepseek/yuanbao 等 streaming_hints 为空的站点）。有信号站点仍走 E0 快路径(0.36s 级)。
 
         坑（chatgpt 明确指出）：
           - Stop→Send 不能做成 `if not stop and send` 的绝对条件：Stop 消失到 Send 出现
@@ -1135,6 +1163,12 @@ class WebAgentDriver:
         # Q3 ②：发送前 assistant 容器数；新回复容器 index = baseline。
         # 评分只扫 index >= baseline 的块，杜绝倒序扫到上一轮末块被当"新回复"（qwen 根因）。
         baseline = int(anchor.get("count", 0))
+        # E0（新增）：发送前 message-id 集合；命中后锁定"发送后新出现的唯一新块"做完成判定
+        # （对话增长 / 其他块 DOM 抖动不再干扰本块稳定判定）。
+        anchor_ids = anchor.get("message_ids")
+        target_id = None           # 当前轮锁定的新回复块 id（E0）
+        target_last = ""           # 该块上一轮文本（E0 稳定计时用）
+        target_stable_since = None # E0 该块稳定起始时刻
         saw_stream = False          # 是否真的观察到过"生成中"状态
         last_text, stable_since = "", None
         observe_since = None    # 观察带（0.70~0.90）进入时刻
@@ -1168,6 +1202,90 @@ class WebAgentDriver:
                 if saw_stream:
                     # 生成结束：放开锚点进入文本稳定判定
                     anchor_text = ""
+
+            # E0（新增 · 根治 chatgpt 厚重/长回复对话增长 300s 超时）
+            # 旧完成判据强依赖"全局末块文本连续 15s 不变"(force 兜底)。长回复流式期间
+            # DOM 持续变化、或对话增长后 React 反复 reconcile 其他块，使末块文本永远凑不出
+            # 15s 稳定窗 → 一路干等到 300s。修复：用发送前 message-id 集合的差集**锁定唯一
+            # 新回复块**，只盯这个块的"文本稳定 + 生成指示消失"完成，稳定窗用短值(默认 2.5s)。
+            if anchor_ids is not None:
+                try:
+                    new_ids = (await self._message_ids(page)) - anchor_ids
+                except Exception:
+                    new_ids = set()
+                if new_ids and not target_id:
+                    target_id = min(new_ids)   # 取最早出现的新 id 作目标块
+                if target_id:
+                    ttext = await self._message_text_by_id(page, target_id)
+                    if ttext and ttext != anchor_text:
+                        # 生成中指示仍亮 → 不算完成（chatgpt 的 stop/send 选择器若命中则更准，
+                        # 未命中也不影响：流式期间目标块文本每轮都变，tstable 永远归零）。
+                        generating = False
+                        if scfg["stop"]:
+                            generating = await self._any_visible(page, scfg["stop"])
+                        elif has_stream:
+                            generating = await self._streaming(page)
+                        if ttext == target_last:
+                            tstable = (time.time() - target_stable_since) * 1000 if target_stable_since else 0.0
+                        else:
+                            target_last, target_stable_since = ttext, time.time()
+                            tstable = 0.0
+                        if not generating:
+                            sc_ok, sc_why = structural_complete(ttext)
+                            # 是否拥有「可靠生成态信号」：stop 选择器或 generating 选择器命中，
+                            # 才能确信「生成指示消失 == 写完」。否则（qwen/deepseek/yuanbao 等
+                            # streaming_hints 为空、stop 选择器失效）generating 恒 False，
+                            # 不能把 2.5s 停顿当完成。
+                            signal_reliable = bool(scfg["stop"]) or has_stream
+                            if signal_reliable:
+                                # 快路径（chatgpt 等站点）：短稳定即判完成（0.36s 级）。
+                                if tstable >= pol["msg_settle_ms"] and sc_ok:
+                                    self.last_reply_state = ReplyState(
+                                        confidence=1.0,
+                                        reason=[f"新 message-id 完成({target_id[:16]}…, 稳定 {tstable:.0f}ms)"],
+                                        finished=True,
+                                    )
+                                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                                    return
+                                if tstable >= pol["msg_force_ms"]:
+                                    # 长窗口稳定但结构校验不过（极少）：仍放行，避免对话增长挂死 300s
+                                    self.last_reply_state = ReplyState(
+                                        confidence=0.85,
+                                        reason=[f"新 message-id 长稳定完成({target_id[:16]}…, "
+                                                f"{tstable:.0f}ms, 结构警告:{sc_why})"],
+                                        finished=True,
+                                    )
+                                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                                    return
+                            else:
+                                # E1（chatgpt 20260901 建议 · 进度感知 settle）：无可靠生成态信号时，
+                                # 2.5s 停顿 ≠ 完成，必须等到更长的「无增长窗口」(no_signal_finish_ms)
+                                # 才判完成，否则长文中途停顿（思考/工具调用/Markdown 重排）会被截断
+                                # （实测 qwen 1394 字符截断在表格中间）。口径与下方指纹路径 E1.5 一致。
+                                if tstable >= pol["no_signal_finish_ms"] and sc_ok:
+                                    self.last_reply_state = ReplyState(
+                                        confidence=0.90,
+                                        reason=[f"新 message-id 进度感知完成({target_id[:16]}…, "
+                                                f"无增长 {tstable:.0f}ms)"],
+                                        finished=True,
+                                    )
+                                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                                    return
+                                if tstable >= pol["msg_force_ms"]:
+                                    # 长窗口稳定但结构校验不过（极少）：仍放行，避免对话增长挂死 300s
+                                    self.last_reply_state = ReplyState(
+                                        confidence=0.85,
+                                        reason=[f"新 message-id 强制兜底完成({target_id[:16]}…, "
+                                                f"{tstable:.0f}ms, 结构警告:{sc_why})"],
+                                        finished=True,
+                                    )
+                                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                                    return
+                                if tstable >= pol["msg_settle_ms"] and not sc_ok:
+                                    if sc_why not in incomplete_noticed:
+                                        incomplete_noticed.add(sc_why)
+                                        print(f"[driver] {self.adapter.name} 新id块疑似截断({sc_why})，继续等")
+                            # 其余（含 no-signal 的 2.5s 可疑停顿）：不完成，继续等（E1 核心）
 
             # B. 指纹判据 —— 没有新文本就啥也不评
             text = await self._last_nonempty_text(page, baseline)
