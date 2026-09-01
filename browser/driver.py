@@ -75,6 +75,26 @@ class NewContainerTimeout(Exception):
     """
 
 
+def looks_complete(text: str) -> bool:
+    """E1 弱负信号（R10 #1②）：文本是否「明显未完成 / 被截断」。
+
+    只查廉价、明显的中断标记（不替代 structural_complete 的围栏/表格校验）：
+      - 以 `:` / `：` / `-` / `•` / `*` / `>` / `…` 结尾 → 大概率还在写（半截列表/标题/引用）；
+      - 末尾出现奇数个 ```（未闭合代码围栏）→ 截断。
+    返回 True = 看起来不完整（继续等），False = 无明显截断。
+    """
+    if not text:
+        return False
+    s = text.rstrip()
+    if len(s) < 4:
+        return False
+    if s[-1] in ":-：•*>…":
+        return True
+    if s.count("```") % 2 == 1:
+        return True
+    return False
+
+
 class WebAgentDriver:
     def __init__(self, pool: BrowserPool, adapter: Adapter, settings: dict):
         self.pool = pool
@@ -84,6 +104,7 @@ class WebAgentDriver:
         self.poll_ms = int(b.get("poll_interval_ms", 800))
         self.reply_timeout = int(b.get("reply_timeout", 300))
         self.last_reply_state = None     # 末次结束判定的评分详情，便于排查误判
+        self._wait_profile = None        # R10 #1③：调用方可设 "normal"(2500ms) / "long"(策略默认)；默认 None=保守
 
     # ---------- 对外主流程（ChatGPT P0 状态机恢复） ----------
     def _plan_mode(self, prompt: str) -> tuple[bool | None, int]:
@@ -206,7 +227,7 @@ class WebAgentDriver:
                 try:
                     # Q3 ②：进入评分前先确认新容器出现（jumped 直接放行，旧基线无意义）
                     await self._wait_new_assistant_gate(page, anchor)
-                    await self._wait_reply(page, anchor)
+                    await self._wait_reply(page, anchor, wait_profile=getattr(self, "_wait_profile", None))
                 finally:
                     self.pool.mark_idle(group, name)
                 text = await self._extract(page)
@@ -1109,7 +1130,7 @@ class WebAgentDriver:
         )
 
     # ---------- 等待回复 ----------
-    async def _wait_reply(self, page: Page, anchor: dict):
+    async def _wait_reply(self, page: Page, anchor: dict, wait_profile: str | None = None):
         """等待新回复 —— **多信号加权评分模型**（chatgpt 2026-08-31「判定」咨询落地）。
 
         为什么改：旧判据只有一条"末块文本连续 stability_ms 没变"。流式 LLM 输出不是连续
@@ -1147,6 +1168,11 @@ class WebAgentDriver:
         timeout = getattr(self, "_reply_timeout_eff", None) or self.reply_timeout
         start = time.time()
         pol = self._reply_policy()
+        # R10 #1③：wait_profile 让调用方选完成策略。normal=短无增长窗(2500ms，省 ~5.5s 延迟，
+        # 适合短提问/烟测)；long/None=保守窗(策略默认 no_signal_finish_ms，防截断，适合长回复/consult 通道)。
+        wp = wait_profile or anchor.get("wait_profile") or None
+        _WP = {"normal": 2500, "long": int(pol["no_signal_finish_ms"])}
+        ns_ms = _WP.get(wp or "", pol["no_signal_finish_ms"])
         scfg = self._stream_cfg()
         has_stream = bool(scfg["generating"])
         has_stop_send = bool(scfg["stop"] or scfg["send"])
@@ -1213,8 +1239,10 @@ class WebAgentDriver:
                     new_ids = (await self._message_ids(page)) - anchor_ids
                 except Exception:
                     new_ids = set()
-                if new_ids and not target_id:
-                    target_id = min(new_ids)   # 取最早出现的新 id 作目标块
+                if not target_id:
+                    if len(new_ids) == 1:
+                        target_id = min(new_ids)   # 恰好 1 个新 id = 无歧义，锁定该块（R10 #1 硬 invariant）
+                    # len != 1（0=还没来 / >1=歧义，可能重排/批量落库）→ 不猜，留待指纹路径兜底
                 if target_id:
                     ttext = await self._message_text_by_id(page, target_id)
                     if ttext and ttext != anchor_text:
@@ -1262,15 +1290,23 @@ class WebAgentDriver:
                                 # 2.5s 停顿 ≠ 完成，必须等到更长的「无增长窗口」(no_signal_finish_ms)
                                 # 才判完成，否则长文中途停顿（思考/工具调用/Markdown 重排）会被截断
                                 # （实测 qwen 1394 字符截断在表格中间）。口径与下方指纹路径 E1.5 一致。
-                                if tstable >= pol["no_signal_finish_ms"] and sc_ok:
-                                    self.last_reply_state = ReplyState(
-                                        confidence=0.90,
-                                        reason=[f"新 message-id 进度感知完成({target_id[:16]}…, "
-                                                f"无增长 {tstable:.0f}ms)"],
-                                        finished=True,
-                                    )
-                                    print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
-                                    return
+                                if tstable >= ns_ms and sc_ok:
+                                    # R10 #1②：即便无增长窗已过且结构校验过，文本仍「明显截断」
+                                    # （以 :/：/-/• 结尾或代码围栏未闭合）→ 不收尾，继续等，
+                                    # 避免把半截列表/表格/代码当完成（qwen 1394 字符截断复现防御）。
+                                    if looks_complete(ttext):
+                                        if "looks_incomplete" not in incomplete_noticed:
+                                            incomplete_noticed.add("looks_incomplete")
+                                            print(f"[driver] {self.adapter.name} 新id块疑似截断(结尾标记)，继续等")
+                                    else:
+                                        self.last_reply_state = ReplyState(
+                                            confidence=0.90,
+                                            reason=[f"新 message-id 进度感知完成({target_id[:16]}…, "
+                                                    f"无增长 {tstable:.0f}ms)"],
+                                            finished=True,
+                                        )
+                                        print(f"[driver] {self.adapter.name} reply done: {self.last_reply_state}")
+                                        return
                                 if tstable >= pol["msg_force_ms"]:
                                     # 长窗口稳定但结构校验不过（极少）：仍放行，避免对话增长挂死 300s
                                     self.last_reply_state = ReplyState(
