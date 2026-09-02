@@ -2,7 +2,9 @@ name: kimi
 # 2026-08-31 用户指示跳过。原因：发送链路坏了（write-read-back + 发送确认 3 次重试全未通过），
 # 且超时 222~502s 拖垮整组。修好 send_selectors 之前不参与任何编排。
 # 恢复方法：把下面这行改成 true（或删掉）。
-enabled: false
+# 2026-09-02 试点恢复：send-ack 两轮修复（R10#1 OR 任一可信信号 + 5703c5e 空 ids 回退 count）
+# 均晚于禁用日期，原故障与 send-ack 同类，实测通过则保持启用；再犯则改回 false。
+enabled: true
 group: normal
 url: https://www.kimi.com/
 url_match: ["kimi.com", "kimi.moonshot.cn"]
