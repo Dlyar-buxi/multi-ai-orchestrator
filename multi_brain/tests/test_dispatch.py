@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 import tempfile
@@ -327,6 +328,102 @@ def t14_cf_adapters_have_reuse_off():
               f"实际 {cfg.get('session_reuse')}")
 
 
+def t15_effective_config_catches_override():
+    """effective_config 能在启动期就揪出「运行态深链盖掉 adapter.url」的隐性 bug。
+
+    regression：今天 claude/chatglm 改了 yaml 根首页，但 session_urls.json 残留深链，
+    且取址优先级是 remembered_session > adapter.url，yaml 改动整段白改却 grep 查不出。
+    这个自检要在「配置明明改了却没生效」再次发生前就 warn。
+    """
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    from agents.registry import Registry, Adapter                  # noqa: E402
+    from browser.session import SessionManager                     # noqa: E402
+    from multi_brain.effective_config import (effective_config,    # noqa: E402
+                                             doctor_effective_config)
+
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd); os.unlink(path)
+    qfd, qpath = tempfile.mkstemp(suffix=".json")
+    os.close(qfd); os.unlink(qpath)
+    try:
+        sm = SessionManager(enabled=True, max_turns=99, max_chars=10**9,
+                            state_path=path, quarantine_path=qpath)
+        # 构造「开了复用，但运行态深链盖掉了 adapter.url」的覆盖场景（= 今天踩的坑）
+        bad = Adapter({"name": "kimi", "url": "https://www.kimi.com/",
+                       "session_reuse": True})
+        sm.remember_session(bad, "https://www.kimi.com/chat/deadbeef", reply_chars=10)
+        # 正常场景：关了复用 → 走 adapter.url，不进覆盖分支，不告警
+        ok_adapter = Adapter({"name": "claude", "url": "https://claude.ai/",
+                              "session_reuse": False})
+        sm._sessions["claude"] = {"url": "https://claude.ai/chat/x",
+                                  "turns": 1, "chars": 1}
+        reg = {"kimi": bad, "claude": ok_adapter}
+
+        rows, warnings = effective_config(reg, sm)
+        check("能合成两个 adapter 的生效入口",
+              {r.agent for r in rows} == {"kimi", "claude"})
+        kimi = [r for r in rows if r.agent == "kimi"][0]
+        check("kimi 来源识别为 remembered_session", kimi.source == "remembered_session")
+        check("kimi 深链盖掉 adapter.url → 被标 WARNING",
+              any("覆盖了 adapter.url" in w for w in warnings))
+        check("claude 关复用走 adapter.url → 不告警",
+              not any("claude" in w for w in warnings))
+        ok, _ = doctor_effective_config(reg, sm)
+        check("doctor 把该冲突判为非 OK", ok is False)
+
+        # 无覆盖冲突基线：都走 adapter.url 时 doctor 应 OK
+        sm2 = SessionManager(enabled=True, max_turns=99, max_chars=10**9,
+                             state_path=path, quarantine_path=qpath)
+        sm2._sessions.clear()
+        ok2, _ = doctor_effective_config(reg, sm2)
+        check("无覆盖冲突时 doctor = OK", ok2 is True)
+    finally:
+        for p in (path, qpath):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
+def t16_session_url_quarantine():
+    """会话深链隔离区：撞 CF 的深链在冷却期内不复用，且可清除；连续命中冷却递增。"""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    from agents.registry import Adapter                                # noqa: E402
+    from browser.session import SessionManager                         # noqa: E402
+
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd); os.unlink(path)
+    qfd, qpath = tempfile.mkstemp(suffix=".json")
+    os.close(qfd); os.unlink(qpath)
+    try:
+        sm = SessionManager(enabled=True, max_turns=99, max_chars=10**9,
+                            state_path=path, quarantine_path=qpath)
+        a = Adapter({"name": "claude", "url": "https://claude.ai/",
+                     "session_reuse": True})
+        bad = "https://claude.ai/chat/07a0da00-deadbeef"
+        sm._sessions["claude"] = {"url": bad, "turns": 1, "chars": 1}
+
+        check("隔离前：深链可被复用", sm.remembered_session(a) == bad)
+        sm.quarantine(bad, reason="CF")
+        check("隔离后：该深链不再复用（强制走 adapter.url）",
+              sm.remembered_session(a) is None)
+        qrec = json.load(open(qpath))
+        check("隔离记录在文件里（非内存一次性）", bad in qrec and qrec[bad]["reason"] == "CF")
+
+        # 成功路径应清除隔离
+        sm.clear_quarantine(bad)
+        check("清除隔离后深链恢复复用", sm.remembered_session(a) == bad)
+
+        # 连续命中 → 冷却递增
+        sm.quarantine(bad); sm.quarantine(bad)
+        qrec = json.load(open(qpath))
+        check("连续两次命中 failures=2", qrec[bad]["failures"] == 2)
+    finally:
+        for p in (path, qpath):
+            if os.path.exists(p):
+                os.unlink(p)
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -347,6 +444,8 @@ def main():
     t12_health_into_circuit()
     t13_session_reuse_flag()
     t14_cf_adapters_have_reuse_off()
+    t15_effective_config_catches_override()
+    t16_session_url_quarantine()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 
