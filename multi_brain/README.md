@@ -41,7 +41,7 @@ python -m multi_brain.main "解释一下什么是依赖注入"
 python -m multi_brain.main --web "联网查今天的 AI 新闻，两个脑独立检索，一个脑汇总"
 ```
 
-现役脑（`data/brains.json` enabled，8 个）：**glm52**（API）、
+现役脑（`data/brains.json` enabled，9 个）：**glm52**（API）、
 **chatgpt / qwen / deepseek / kimi / doubao / yuanbao**（网页）、
 claude（网页，卡 Cloudflare 验证页，熔断中）、workbuddy（执行端）。
 chatglm 未启用（首页能开但一交互就卡 CF 滑块，需人工过一次验证）。

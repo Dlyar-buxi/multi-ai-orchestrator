@@ -10,11 +10,11 @@
     "reliability": 0.85,
     "cost_score": 2,
     "concurrency": 1,
-    "latency_ms": 3537,
-    "success_rate": 0.996,
-    "samples": 12,
+    "latency_ms": 2599,
+    "success_rate": 0.9974,
+    "samples": 14,
     "note": "Claude Code 当前后端，glm-5.2，疑似限时免费，provider 可替换",
-    "quality": 0.9476
+    "quality": 0.9665
   },
   "glm47flash": {
     "kind": "glm",
