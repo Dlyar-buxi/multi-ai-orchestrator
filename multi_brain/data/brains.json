@@ -10,11 +10,11 @@
     "reliability": 0.85,
     "cost_score": 2,
     "concurrency": 1,
-    "latency_ms": 5070,
-    "success_rate": 0.9938,
-    "samples": 10,
+    "latency_ms": 3537,
+    "success_rate": 0.996,
+    "samples": 12,
     "note": "Claude Code 当前后端，glm-5.2，疑似限时免费，provider 可替换",
-    "quality": 0.9181
+    "quality": 0.9476
   },
   "glm47flash": {
     "kind": "glm",
@@ -106,7 +106,7 @@
   "doubao": {
     "kind": "web",
     "site": "doubao",
-    "enabled": false,
+    "enabled": true,
     "coding": 0.7,
     "reasoning": 0.72,
     "web": 0.8,
@@ -115,15 +115,15 @@
     "reliability": 0.8,
     "cost_score": 0,
     "concurrency": 1,
-    "latency_ms": 12000,
+    "latency_ms": 22000,
     "success_rate": 0.85,
-    "samples": 0,
-    "note": "diedai 有适配器，未启用"
+    "samples": 1,
+    "note": "diedai 网页驱动；2026-09-02 e2e 通过（send-ack mode=message_id ids=10，有 message-id 能力），启用"
   },
   "yuanbao": {
     "kind": "web",
     "site": "yuanbao",
-    "enabled": false,
+    "enabled": true,
     "coding": 0.7,
     "reasoning": 0.72,
     "web": 0.8,
@@ -132,10 +132,10 @@
     "reliability": 0.8,
     "cost_score": 0,
     "concurrency": 1,
-    "latency_ms": 12000,
+    "latency_ms": 21000,
     "success_rate": 0.85,
-    "samples": 0,
-    "note": "diedai 有适配器，未启用"
+    "samples": 1,
+    "note": "diedai 网页驱动；2026-09-02 e2e 通过（send-ack mode=fallback ids=0，无 message-id 能力），启用"
   },
   "kimi": {
     "kind": "web",

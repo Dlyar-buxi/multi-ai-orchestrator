@@ -41,8 +41,10 @@ python -m multi_brain.main "解释一下什么是依赖注入"
 python -m multi_brain.main --web "联网查今天的 AI 新闻，两个脑独立检索，一个脑汇总"
 ```
 
-现役脑（`data/brains.json` enabled）：**glm52**（API）、**chatgpt / qwen / deepseek / kimi**（网页）、
-claude（网页，cookie 过期熔断中）、workbuddy（执行端）。doubao/yuanbao/chatglm 已验证登录态，按需启用。
+现役脑（`data/brains.json` enabled，8 个）：**glm52**（API）、
+**chatgpt / qwen / deepseek / kimi / doubao / yuanbao**（网页）、
+claude（网页，卡 Cloudflare 验证页，熔断中）、workbuddy（执行端）。
+chatglm 未启用（首页能开但一交互就卡 CF 滑块，需人工过一次验证）。
 
 用项目 Python（有 playwright）跑：`C:/Users/2013/AppData/Local/Python/pythoncore-3.14-64/python.exe`
 
@@ -75,14 +77,44 @@ ChatGPT 给每个子任务写 `acceptance` 文本。约定：**引号包裹的�
 - `rule_score` 含 `success_rate×30`（EMA 近期加权，慢性降权）
 - **CircuitBreaker**（`dispatcher.py`，内存 only，绝不写 brains.json）：
   3 连败 → OPEN 5min；HALF_OPEN 试探失败 → 冷却翻倍（10/20/40/60min 上限）；
-  `AUTH_EXPIRED`（登录过期）→ 直接 OPEN 30min；成功一次 → 立即复位。
-  `pick_brain` 跳过 OPEN 中的脑（即使 ChatGPT prefer 也不尊重，防每轮白烧 30s）。
+  成功一次 → 立即复位。`pick_brain` 跳过 OPEN 中的脑（即使 ChatGPT prefer 也不尊重，防每轮白烧 30s）。
 - **登录态日检** `health_check.py`：复用 VERIFY_URLS 只读巡检 8 站，写
   `data/runtime/brain_health.json`（运行态文件，已 gitignore）；
-  `run()` 启动时把 AUTH_EXPIRED 的脑联动熔断（`last_success` 防旧巡检覆盖新成功）。
-  已注册 WorkBuddy 每日 09:00 自动化跑巡检 + 告警。
+  `run()` 启动时按 `UNHEALTHY_COOLDOWN` 把不可用的脑联动熔断
+  （`last_success` 防旧巡检覆盖新成功）。已注册 WorkBuddy 每日 09:00 自动化跑巡检 + 告警。
 - 运行链路对比：以前「claude 登录失效 → 每轮白烧 30s → fallback」，
-  现在「日检发现 AUTH_EXPIRED → 熔断 → 调度根本不选它」。
+  现在「日检发现不可用 → 熔断 → 调度根本不选它」。
+
+**巡检三态**（2026-09-03 修正：此前是两态，存在假绿）：
+
+| 状态 | 含义 | 恢复动作 | 进熔断 |
+|---|---|---|---|
+| `AUTH_OK` | 可用 | — | 否 |
+| `AUTH_EXPIRED` | 凭证失效（看到登录按钮 / URL 带 login） | 重导 cookie | 是 |
+| `AUTH_CHALLENGE` | 卡 Cloudflare / 滑块验证页 | **人工过验证**（重导 cookie 无效） | 是 |
+| `UNKNOWN` | 没查到（如浏览器没起来） | — | **否**（没查到 ≠ 不可用） |
+
+判据顺序必须是「**先查验证页，再查登录标志**」——CF 挑战页既没有登录按钮、URL 也不带 login，
+反了就会被算成健康。此前正是因此报"8 站全部健康"，调度每轮挑中 claude 白烧一整轮
+（详见 `state/ISSUES.md`「巡检 CF 假绿」）。
+
+> ⚠️ **已知盲区**：巡检是"访问首页 + 看标题/登录标志"的**轻量探测**，
+> 探不到"首页能开、一交互就触发 CF"的情况（chatglm 实测：巡检 `AUTH_OK`，
+> 真实发消息卡滑块）。撞到时由调度层熔断兜底，根治方案已问 ChatGPT。
+
+### 入口地址优先级（改 url 前必读）
+
+`pool.ensure_page` 的取址顺序是 **`remembered_session` > `adapter.url`**
+（`pool.py:693` 先 `goto(resume)`，只有失败才落到 `714` 的 `goto(adapter.url)`）。
+
+所以**光改 yaml 的 `url` 可能一点用都没有**：`state/session_urls.json`
+（gitignore，跨进程保留）里残留的历史会话深链会把它整个盖掉。
+2026-09-03 实测踩过：claude/chatglm 6 处入口全改成根首页绕 CF，结果 yaml 里的 url
+一次都没被执行，chatglm 照旧走那条必弹滑块的 `main/alltoolsdetail?...`。
+
+CF 高危站点用 `session_reuse: false` 关掉深链复用（`Adapter.session_reuse`，默认 True）。
+**读写两侧都必须挡**——只清 `session_urls.json` 只能顶一轮，下次成功回复后
+`remember_session` 又把深链写回来。代价是每轮开新会话、无跨轮上下文。
 
 ## 文件
 
@@ -113,12 +145,27 @@ ChatGPT 给每个子任务写 `acceptance` 文本。约定：**引号包裹的�
   「高分失败脑 → 自动换低分成功脑」「失败脑只调 1 次不死磕」「真实 GLM 接住 fallback」
 - ✅ **验收驱动换脑**：答案缺 acceptance 引号字面值 → 视同失败自动换下一个脑
   （t9/t10 用例）；质量分 EMA 写回画像并参与评分
-- ✅ **熔断 + 巡检联动**（t11 + 实测）：3 连败 OPEN / AUTH_EXPIRED 立即 OPEN /
-  成功复位 / 冷却翻倍；巡检判 claude AUTH_EXPIRED 后 prefer=claude 被跳过改选 qwen
+- ✅ **熔断 + 巡检联动**（t11/t12 + 实测）：3 连败 OPEN / 不可用状态立即 OPEN /
+  成功复位 / 冷却翻倍；巡检判 claude 不可用后 prefer=claude 被跳过改选 qwen
 - ✅ **真实联网调度**（--web，134.9s）：ChatGPT 路由 T1 deepseek 独立检索 ✓（21s 首秀）
   / T2 kimi（gate 超时 → fallback chatgpt ✓）/ T3 chatgpt 核验汇总 ✓；
   链式上下文让 T3 拿到双份检索结果做去重
 - ✅ 能力画像 EMA 回写
+
+## 已验证（2026-09-03）
+
+- ✅ **巡检三态修复**（真实巡检，非单测）：claude 从"误报健康"改为正确判
+  `AUTH_CHALLENGE`（`reason=标题命中 CF: Just a moment...`），
+  结果 `AUTH_OK 7 / AUTH_CHALLENGE 1 / AUTH_EXPIRED 0`，退出码 1 告警
+- ✅ **启动超时修复**：`launch_persistent_context` 180s 超时 → **71.5s** 正常启动，
+  8 站全部拿到真实判定
+- ✅ **doubao / yuanbao 启用**：trio e2e 全链路通过（doubao send-ack
+  `mode=message_id ids=10`（有 message-id 能力）；yuanbao `mode=fallback ids=0`（无））
+- ✅ **入口地址优先级踩坑修复**：绕 CF 的 6 处入口改成根首页后实测**完全没生效**，
+  被 `session_urls.json` 的残留深链盖掉。新增 `session_reuse` 开关，
+  claude/chatglm 置 false 并读写双侧拦截（详见上文「入口地址优先级」）
+- ✅ 测试集 **42/42** 全绿（t12 巡检三态联动 7 项；t13 会话复用开关读写双侧 6 项；
+  t14 真实 yaml 断言 claude/chatglm = 根首页 + 关复用 4 项）
 
 ## 测试
 
@@ -132,6 +179,20 @@ python multi_brain/tests/test_dispatch.py --offline  # 跳过真实 API
 - **fallback 会挑回同一个失败脑**：`pick_brain` 不排除已试过的脑，失败后重新评分
   可能把刚挂的脑再挑回来，循环随即退出、其他候选轮不到。修法：`pick_brain` 加
   `exclude` 参数，fallback 时传入 `tried` 集合。回归测试：「失败脑只被调 1 次」。
+
+## 已修 bug（2026-09-03）
+
+- **巡检 CF 假绿（比不巡检更危险）**：原判据只有"登录按钮可见 or URL 带 login"，
+  而 Cloudflare 挑战页两者都不满足 → 被判 `AUTH_OK`。实测 claude 的 title 是
+  `"Just a moment..."`（就是 CF 页）却报"8 站全部健康"，导致调度每轮挑中它、
+  跑完一整轮才撞 LoginExpired 白烧。修法：复用 `browser/guard.detect_cloudflare`，
+  判据顺序改成「先查验证页、再查登录标志」，两态改三态，两类不可用都进熔断。
+- **persistent profile 崩溃恢复拖垮启动**：profile 涨到 1.1GB 且残留 `recovery.jsonlz4`
+  时，Firefox 每次启动都去恢复崩溃前的全部标签页（含卡在 CF 页的 chatglm），
+  握手 180s 完不成 → 巡检 8 站全 UNKNOWN，整轮 361s。
+  排查关键：用临时 profile 冷启动只要 0.8s → 锁定是 profile 而非资源问题
+  （当时内存 89.4% 差点误判）。修法：启动加 `firefox_user_prefs` 关掉会话恢复
+  ——登录态在 cookies.sqlite，与"恢复标签页"无关，不受影响。
 
 ## 下一步（按 ChatGPT 建议排）
 
