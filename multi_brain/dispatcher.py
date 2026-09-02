@@ -50,6 +50,7 @@ class Circuit:
     opened_at: float | None = None     # time.time()；None = CLOSED
     cooldown_s: int = 300
     last_success: float = 0.0          # 最近一次成功时刻（巡检联动防旧数据覆盖新成功）
+    interaction_cf: int = 0            # 真实交互级 CF 连续命中计数（见 record_interaction_cf）
 
     def available(self) -> bool:
         """CLOSED 或冷却结束（HALF_OPEN 允许一次试探）→ 可用。"""
@@ -62,6 +63,7 @@ class Circuit:
         self.opened_at = None
         self.cooldown_s = 300
         self.last_success = time.time()
+        self.interaction_cf = 0
 
     def failure(self, auth_expired: bool = False):
         if auth_expired:
@@ -77,6 +79,20 @@ class Circuit:
             self.cooldown_s = min(self.cooldown_s * 2, 3600)
         elif self.failures >= 3:
             self.opened_at = time.time()   # 首次 OPEN，冷却保持 300s
+
+    def interaction_cf_hit(self):
+        """真实 send 阶段撞 Cloudflare/Turnstile（首页能开、交互被拦）。
+
+        【2026-09-03 Q3 主方案 · ChatGPT 建议】
+        轻量巡检永远证明不了"下一次真实 send 一定不触发 CF"，所以真实交互失败的
+        权重必须高于巡检成功：首页 AUTH_OK + 最近一次真实交互 = CF → 直接判不可用。
+        一次撞到就 OPEN 30min（与 AUTH_EXPIRED/CHALLENGE 同档，属"需人工/等风控解除"），
+        不像普通失败要累计 3 次——交互级 CF 是稳定信号，不会"偶发一次就自己好"。
+        """
+        self.interaction_cf += 1
+        self.failures += 1
+        self.opened_at = time.time()
+        self.cooldown_s = 1800
 
 
 _CIRCUITS: dict[str, Circuit] = {}
@@ -98,6 +114,11 @@ def record_success(brain_id: str):
 
 def record_failure(brain_id: str, auth_expired: bool = False):
     circuit_for(brain_id).failure(auth_expired=auth_expired)
+
+
+def record_interaction_cf(brain_id: str):
+    """真实交互级 CF 命中：一次即 OPEN 30min（首页能开但 send 被拦）。"""
+    circuit_for(brain_id).interaction_cf_hit()
 
 
 # 巡检判定为「不可用」的状态 → 熔断冷却秒数。

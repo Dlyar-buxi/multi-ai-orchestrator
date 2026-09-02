@@ -35,7 +35,8 @@ from multi_brain.brains.glm_cli import GLMBrain              # noqa: E402
 from multi_brain.result import BrainResult                   # noqa: E402
 from multi_brain.dispatcher import (rule_score, pick_brain,          # noqa: E402
                                     circuit_for, record_success,
-                                    record_failure, _CIRCUITS)
+                                    record_failure, record_interaction_cf,
+                                    _CIRCUITS)
 from multi_brain.tasks import Task, parse_plan               # noqa: E402
 from multi_brain.execution.guards import check_command, Decision  # noqa: E402
 import multi_brain.main as mbmain                            # noqa: E402
@@ -220,6 +221,36 @@ def t11_circuit_breaker():
     check("试探失败再 OPEN 且冷却翻倍",
           circuit_for("cb_lo").cooldown_s == min(old_cd * 2, 3600)
           and not circuit_for("cb_lo").available())
+    _CIRCUITS.clear()
+
+
+def t11b_interaction_cf():
+    """真实交互级 CF（首页能开、send 被 Turnstile 拦）→ 一次即 OPEN 30min。
+
+    【2026-09-03 Q3 主方案】轻量巡检永远证明不了"下一次 send 不触发 CF"，
+    所以真实交互失败的权重高于巡检成功：首页 AUTH_OK + 最近一次真实交互 = CF
+    → 直接判不可用，不等普通 3 连败。success 复位交互计数。
+    """
+    _CIRCUITS.clear()
+    task = Task(goal="x", requires_code=True)
+    b = FakeFailBrain("icf", HI)
+    reg = {"icf": b}
+    # 普通失败累计 <3 → 还没熔断
+    record_failure("icf")
+    record_failure("icf")
+    check("普通失败 2 次未达 3 连败 → 仍可用", circuit_for("icf").available())
+    # 一次交互级 CF → 立即 OPEN 30min
+    record_interaction_cf("icf")
+    c = circuit_for("icf")
+    check("交互级 CF 一次即 OPEN", not c.available())
+    check("交互级 CF 冷却取 30min（与 AUTH_EXPIRED/CHALLENGE 同档）",
+          c.cooldown_s == 1800)
+    check("交互级 CF 计数累加", c.interaction_cf == 1)
+    check("交互级 CF 当前不选该脑", pick_brain(task, reg, prefer="icf") is None)
+    # 成功一次 → 复位（含交互计数），重新可用
+    record_success("icf")
+    check("成功复位交互计数", circuit_for("icf").interaction_cf == 0)
+    check("成功一次立即复位可用", circuit_for("icf").available())
     _CIRCUITS.clear()
 
 
@@ -424,6 +455,77 @@ def t16_session_url_quarantine():
                 os.unlink(p)
 
 
+class PromptRecordingBrain(Brain):
+    """记录每次 ask 收到的 prompt，用于验证 run() 的上下文注入行为。"""
+
+    def __init__(self, brain_id, capability, answer="决定采用方案A，理由充分"):
+        super().__init__(brain_id, capability)
+        self.calls = 0
+        self.prompts: list[str] = []
+        self._answer = answer
+
+    async def ask(self, prompt, timeout=300):
+        self.calls += 1
+        self.prompts.append(prompt)
+        return BrainResult.success(self.brain_id, self._answer, 100)
+
+
+def t17_blackboard_basic():
+    """Blackboard 纯单测：ingest 启发式分流、summary 渲染、序列化往返、退化路径。"""
+    from multi_brain.blackboard import Blackboard
+    bb = Blackboard()
+    check("空黑板 len=0", len(bb) == 0)
+    added = bb.ingest("决定采用方案A\n待确认是否兼容B", "S1")
+    check("ingest 返回 entries 且至少一条", len(added) >= 1)
+    s = bb.summary()
+    check("summary 含【已定决策】", "已定决策" in s)
+    check("summary 含【待解问题】", "待解问题" in s)
+    # 序列化往返
+    bb2 = Blackboard.from_dict(bb.to_dict())
+    check("序列化往返条目数一致", len(bb2) == len(bb))
+    # 人为分类写入
+    bb.add_fact("已知事实X", "manual")
+    check("add_fact 生效",
+          any(e.kind == "facts" and e.text == "已知事实X" for e in bb._entries))
+    # 启发式退化：超短无换行 → 单条 fact
+    bb3 = Blackboard()
+    bb3.ingest("一句话摘要", "Z")
+    check("退化路径仍写入单条 fact",
+          len(bb3) == 1 and bb3._entries[0].kind == "facts")
+
+
+def t18_blackboard_injected_into_prompt():
+    """run() 把成功脑回答灌进黑板，并把黑板摘要注入后续子任务 prompt。
+
+    验证 Q4 MVP 真的接进主流程：不止模块存在，还要在下一条子任务里看到
+    「【跨脑共享黑板】」这一段——即结构化上下文确实在跨子任务流动，
+    而不是又退化成纯文本截断。
+    """
+    plan_json = ('{"tasks":['
+                 '{"id":"S1","goal":"先决定方案","brain_id":"probe","priority":1,"expected_seconds":30,"needs_execution":false,"acceptance":""},'
+                 '{"id":"S2","goal":"按方案实现","brain_id":"probe","priority":2,"expected_seconds":30,"needs_execution":false,"acceptance":""}]}')
+    router = FakeOKBrain("chatgpt", dict(LO, latency_ms=10**9), answer=plan_json)
+    probe = PromptRecordingBrain("probe", HI, answer="决定采用方案A，理由充分")
+    reg = {"chatgpt": router, "probe": probe}
+    orig = mbmain.update_capability
+    mbmain.update_capability = lambda *a, **k: None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            mbmain.RUNS = os.path.join(td, "runs.jsonl")
+            result = asyncio.run(mbmain.run(
+                "测试黑板注入", use_router=True, registry=reg, quiet=True))
+    finally:
+        mbmain.update_capability = orig
+    check("两子任务整体成功", result is True)
+    check("probe 被调 2 次（两个子任务）", probe.calls == 2, f"calls={probe.calls}")
+    check("首个子任务 prompt 无黑板（尚未有上下文）",
+          len(probe.prompts) >= 1 and "【跨脑共享黑板" not in probe.prompts[0])
+    check("后续子任务 prompt 注入了跨脑黑板",
+          len(probe.prompts) >= 2 and "【跨脑共享黑板" in probe.prompts[1])
+    check("后续子任务 prompt 也带前序回答上下文",
+          len(probe.prompts) >= 2 and "前序子任务" in probe.prompts[1])
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -441,11 +543,14 @@ def main():
     t9_acceptance_check()
     t10_acceptance_fail_triggers_fallback()
     t11_circuit_breaker()
+    t11b_interaction_cf()
     t12_health_into_circuit()
     t13_session_reuse_flag()
     t14_cf_adapters_have_reuse_off()
     t15_effective_config_catches_override()
     t16_session_url_quarantine()
+    t17_blackboard_basic()
+    t18_blackboard_injected_into_prompt()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 

@@ -164,8 +164,16 @@ CF 高危站点用 `session_reuse: false` 关掉深链复用（`Adapter.session_
 - ✅ **入口地址优先级踩坑修复**：绕 CF 的 6 处入口改成根首页后实测**完全没生效**，
   被 `session_urls.json` 的残留深链盖掉。新增 `session_reuse` 开关，
   claude/chatglm 置 false 并读写双侧拦截（详见上文「入口地址优先级」）
-- ✅ 测试集 **42/42** 全绿（t12 巡检三态联动 7 项；t13 会话复用开关读写双侧 6 项；
-  t14 真实 yaml 断言 claude/chatglm = 根首页 + 关复用 4 项）
+- ✅ 测试集 **72/72** 全绿（t11b 交互级 CF 一次即 OPEN 30min；t12 巡检三态联动 7 项；
+  t13 会话复用开关读写双侧 6 项；t14 真实 yaml 断言 claude/chatglm = 根首页+关复用 4 项；
+  t15 effective_config 揪出"深链盖掉 adapter.url"；t16 深链隔离区；t17 黑板单测 9 项；
+  t18 黑板注入后续子任务 prompt 集成 5 项）
+- ✅ **交互级 CF 熔断**（Q3 主方案落地）：首页能开、但 send 被 Turnstile 拦 → 一次即 OPEN 30min，
+  `dispatcher.record_interaction_cf` + `main.run` 检测（`cloudflare`/`turnstile`/`captcha` 态 /
+  `BrainState.CAPTCHA`），权重高于轻量巡检（修正"巡检证明能用"的假绿）
+- ✅ **跨脑共享黑板（Blackboard MVP，Q4 #2 落地）**：`multi_brain/blackboard.py` 四类字段
+  （facts/decisions/artifacts/open_questions）启发式 ingest；`main.run` 每轮子任务成功后灌入，
+  后续子任务 prompt 注入 `summary()`，取代原来的"链式上下文截断 2000 字符"
 
 ## 测试
 

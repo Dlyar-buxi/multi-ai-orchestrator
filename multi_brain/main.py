@@ -29,6 +29,7 @@ from multi_brain.dispatcher import (route, pick_brain,
 from multi_brain.execution.workbuddy import WorkBuddy
 from multi_brain.execution.guards import Decision
 from multi_brain.brains.base import BrainState
+from multi_brain.blackboard import Blackboard
 
 
 def repo_root() -> str:
@@ -138,6 +139,7 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
 
     wb = WorkBuddy()
     answers: list[str] = []      # 所有脑的历史回答（执行时从最新往回找代码）
+    bb = Blackboard()            # 跨脑结构化共享上下文（Q4 · ChatGPT MVP）
     final = None
     all_ok = True
 
@@ -184,12 +186,17 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
         accepted = False
         while brain is not None and brain.brain_id not in tried:
             tried.add(brain.brain_id)
-            # 链式子任务：把前序脑的回答带给当前脑（审查/续写才有上下文）
+            # 链式子任务：把前序脑的回答 + 跨脑黑板带给当前脑（审查/续写才有上下文）
             prompt = st.goal
+            ctx_parts: list[str] = []
+            if len(bb):
+                ctx_parts.append(
+                    f"【跨脑共享黑板（已确认事实/决策/产物/待问）】\n{bb.summary()}")
             if answers:
                 ctx = "\n\n".join(a[:2000] for a in answers[-2:])
-                prompt = (f"{st.goal}\n\n"
-                          f"【前序子任务的大脑回答，供参考/审查】\n{ctx}")
+                ctx_parts.append(f"【前序子任务的大脑回答，供参考/审查】\n{ctx}")
+            if ctx_parts:
+                prompt = f"{st.goal}\n\n" + "\n\n".join(ctx_parts)
             out(f"[提问] {st.id} → {brain.brain_id} …")
             result = await brain.ask(prompt, timeout=min(st.expected_seconds + 120, 300))
             q = None
@@ -201,12 +208,26 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
             update_capability(brain.brain_id, result.ok, result.latency_ms, quality=q)
             # 熔断记账：成功+验收过 → 复位；失败/不达标 → 连败 +1（登录过期直接 OPEN 30min）
             if result.ok and accepted:
+                # 把该脑回答灌进跨脑黑板，供后续子任务/审查共享结构化上下文
+                bb.ingest(result.answer, st.id, heuristic=True)
+                if not quiet:
+                    out(f"  🧭 黑板已记录 {len(bb)} 条（事实/决策/产物/待问）")
                 record_success(brain.brain_id)
             else:
                 auth_exp = (brain.state == BrainState.AUTH_EXPIRED
                             or "loginexpired" in (result.error or "").lower()
                             or "登录过期" in (result.error or ""))
-                record_failure(brain.brain_id, auth_expired=auth_exp)
+                # 真实交互级 CF（首页能开、send 被 Turnstile 拦）：一次即 OPEN 30min，
+                # 权重高于巡检成功（Q3 主方案）。首页 AUTH_OK + 最近真实交互 = CF 即判不可用。
+                interaction_cf = (brain.state == BrainState.CAPTCHA
+                                 or "cloudflare" in (result.error or "").lower()
+                                 or "turnstile" in (result.error or "").lower()
+                                 or "captcha" in (result.error or "").lower())
+                if interaction_cf:
+                    record_interaction_cf(brain.brain_id)
+                    out(f"  ⚠️ 交互级 CF（首页能开但发送被拦）→ 该脑熔断 30min，本轮不再选")
+                else:
+                    record_failure(brain.brain_id, auth_expired=auth_exp)
             trace.append({"subtask": st.id, "brain": brain.brain_id, "ok": result.ok,
                           "latency_ms": result.latency_ms, "error": result.error,
                           "accepted": accepted, "acceptance_missing": missing,
