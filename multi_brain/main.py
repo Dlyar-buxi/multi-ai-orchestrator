@@ -1,0 +1,220 @@
+"""多大脑调度系统 MVP 入口。
+
+用法:
+    python -m multi_brain.main "任务描述"
+    python -m multi_brain.main --no-router "任务描述"   # 跳过 ChatGPT 总调度，纯规则
+    python -m multi_brain.main --exec "任务描述"        # 标记需要执行（写代码+运行）
+
+闭环：用户任务 → ChatGPT 拆任务/指脑 → 本地规则校正 → 脑回答 → 机检验收
+      （引号字面值，不达标视同失败换脑）→（需要执行的）WorkBuddy 沙盒执行 →
+      执行输出再过验收 → 真实质量分 EMA 写回画像 → runs.jsonl 留痕
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from multi_brain.tasks import Task
+from multi_brain.registry import build_registry, brain_ids_for_router, load_capabilities, DATA
+from multi_brain.dispatcher import route, pick_brain
+from multi_brain.execution.workbuddy import WorkBuddy
+from multi_brain.execution.guards import Decision
+from multi_brain.brains.web_brain import shutdown_browsers
+
+RUNS = os.path.join(DATA, "runs.jsonl")
+
+
+def log_run(record: dict):
+    os.makedirs(DATA, exist_ok=True)
+    with open(RUNS, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def update_capability(brain_id: str, ok: bool, latency_ms: int,
+                      quality: float | None = None, alpha: float = 0.2):
+    """EMA 更新能力画像：success_rate / latency_ms / quality / samples。
+
+    quality 为 None 表示本次没有质量信号（如传输层失败），不污染质量分；
+    只有真正拿到答案并被机检验收打过分时才 EMA 写回 quality 字段。
+    """
+    path = os.path.join(DATA, "brains.json")
+    caps = load_capabilities()
+    if brain_id not in caps:
+        return
+    c = caps[brain_id]
+    c["samples"] = c.get("samples", 0) + 1
+    c["success_rate"] = round(c.get("success_rate", 0.8) * (1 - alpha) + (1.0 if ok else 0.0) * alpha, 4)
+    c["latency_ms"] = int(c.get("latency_ms", 1000) * (1 - alpha) + latency_ms * alpha)
+    if quality is not None:
+        c["quality"] = round(c.get("quality", 0.8) * (1 - alpha) + quality * alpha, 4)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(caps, f, ensure_ascii=False, indent=2)
+
+
+# 验收标准里『引号包裹的字面值』视为必须出现在答案/输出里的关键结果，
+# 例如：验收标准写「输出包含 "PASS"」→ 答案或执行输出里必须真出现 PASS。
+_QUOTE_RE = re.compile(r'["“”「『](.*?)["“”」』]')
+
+
+def acceptance_check(acceptance: str, *texts: str) -> tuple[bool, list[str]]:
+    """机检验收：验收标准中的所有引号字面值都必须出现在 texts 里。
+
+    没有引号 → 没有可机检项，直接放行（不阻断，留给成功率兜底）。
+    返回 (是否通过, 缺失的字面值列表)。
+    """
+    expects = [s for s in (x.strip() for x in _QUOTE_RE.findall(acceptance or "")) if s]
+    if not expects:
+        return True, []
+    blob = "\n".join(t for t in texts if t)
+    missing = [e for e in expects if e not in blob]
+    return (not missing), missing
+
+
+def extract_python(text: str) -> str | None:
+    m = re.search(r"```python\s*\n(.*?)```", text, re.S)
+    return m.group(1) if m else None
+
+
+async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
+              registry: dict | None = None, quiet: bool = False):
+    trace: list[dict] = []
+    if registry is None:
+        registry = build_registry()
+        valid_ids = brain_ids_for_router()
+    else:
+        # 测试注入 registry 时，白名单从注入的脑推导
+        valid_ids = list(registry.keys()) + ["workbuddy"]
+    task = Task(
+        goal=goal,
+        requires_code=True,
+        requires_reasoning=True,
+        requires_execution=needs_execution,
+    )
+
+    def out(*a):
+        if not quiet:
+            print(*a)
+
+    out(f"[任务] {goal}")
+    router = registry.get("chatgpt") if use_router else None
+    plan = await route(task, registry, router, valid_ids)
+    out(f"[调度] 来源={plan.source}，子任务 {len(plan.tasks)} 个")
+    for st in plan.tasks:
+        out(f"  · {st.id} → {st.brain_id}: {st.goal[:60]}")
+
+    wb = WorkBuddy()
+    answers: list[str] = []      # 所有脑的历史回答（执行时从最新往回找代码）
+    final = None
+    all_ok = True
+
+    for st in plan.tasks:
+        # workbuddy 子任务：执行之前脑给出的代码（从最新回答往回找）
+        if st.brain_id == "workbuddy" or st.needs_execution:
+            code = None
+            for ans in reversed(answers):
+                code = extract_python(ans)
+                if code:
+                    break
+            if code:
+                out(f"[执行] {st.id} 运行大脑给出的代码 …")
+                er = await wb.run_python(code, filename=f"{st.id}.py",
+                                         timeout=min(st.expected_seconds + 60, 300))
+            else:
+                out(f"[执行] {st.id} 没有可执行代码，跑目标命令 …")
+                er = await wb.run_shell(st.goal, timeout=min(st.expected_seconds + 60, 300))
+            passed, missing = acceptance_check(st.acceptance, er.output, *answers)
+            out(f"  决策={er.decision.value} 成功={er.ok} {er.reason}")
+            if not passed:
+                out(f"  ✗ 机检验收未过，输出缺少: {missing}")
+            if er.output:
+                out("  输出:", er.output[:400].replace("\n", "\n       "))
+            trace.append({"subtask": st.id, "actor": "workbuddy",
+                          "decision": er.decision.value, "ok": er.ok,
+                          "reason": er.reason, "output": er.output[:500],
+                          "acceptance_passed": passed, "acceptance_missing": missing})
+            if not (er.ok and passed):
+                all_ok = False
+            final = er
+            continue
+
+        # 脑子任务：优先尊重计划指定的脑，失败或验收不达标则规则 fallback
+        brain = pick_brain(task, registry, prefer=st.brain_id)
+        if brain is None:
+            out(f"[调度] 没有可用脑，任务 {st.id} 跳过")
+            trace.append({"subtask": st.id, "ok": False, "error": "no_brain"})
+            all_ok = False
+            continue
+
+        tried = set()
+        result = None
+        accepted = False
+        while brain is not None and brain.brain_id not in tried:
+            tried.add(brain.brain_id)
+            # 链式子任务：把前序脑的回答带给当前脑（审查/续写才有上下文）
+            prompt = st.goal
+            if answers:
+                ctx = "\n\n".join(a[:2000] for a in answers[-2:])
+                prompt = (f"{st.goal}\n\n"
+                          f"【前序子任务的大脑回答，供参考/审查】\n{ctx}")
+            out(f"[提问] {st.id} → {brain.brain_id} …")
+            result = await brain.ask(prompt, timeout=min(st.expected_seconds + 120, 300))
+            q = None
+            accepted = False
+            missing: list[str] = []
+            if result.ok:
+                accepted, missing = acceptance_check(st.acceptance, result.answer)
+                q = 1.0 if accepted else 0.0   # 拿到答案才有质量信号
+            update_capability(brain.brain_id, result.ok, result.latency_ms, quality=q)
+            trace.append({"subtask": st.id, "brain": brain.brain_id, "ok": result.ok,
+                          "latency_ms": result.latency_ms, "error": result.error,
+                          "accepted": accepted, "acceptance_missing": missing,
+                          "answer_head": result.answer[:200]})
+            if result.ok and accepted:
+                out(f"  ✓ {result.latency_ms}ms，回 {len(result.answer)} 字符，验收通过")
+                break
+            if result.ok:
+                out(f"  ✗ 答案缺验收字面值 {missing}，尝试下一个脑 …")
+            else:
+                out(f"  ✗ {result.error}，尝试下一个脑 …")
+            brain = pick_brain(task, registry, exclude=tried)   # fallback：排除已试过的
+
+        if result and result.ok and accepted:
+            answers.append(result.answer)
+            final = result
+        else:
+            out(f"[失败] 子任务 {st.id} 所有候选脑都不可用/不达标")
+            log_run({"goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": False})
+            return False
+
+    ok = all_ok and bool(final) and getattr(final, "ok", False)
+    log_run({"goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": ok})
+    out(f"\n[完成] 整体 {'成功' if ok else '失败'}，留痕 {RUNS}")
+    if answers:
+        out("\n----- 大脑最终答案（截断） -----\n" + answers[-1][:800])
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("goal", help="任务描述")
+    ap.add_argument("--no-router", action="store_true", help="跳过 ChatGPT 总调度")
+    ap.add_argument("--exec", dest="exec_", action="store_true", help="标记需要执行")
+    args = ap.parse_args()
+    try:
+        ok = asyncio.run(run(args.goal, not args.no_router, args.exec_))
+    finally:
+        try:
+            asyncio.run(shutdown_browsers())
+        except Exception:
+            pass
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,211 @@
+"""multi_brain 调度与执行测试集。
+
+跑法（项目根目录）：
+    python multi_brain/tests/test_dispatch.py            # 全部（含 1 个真实 GLM 集成用例）
+    python multi_brain/tests/test_dispatch.py --offline  # 跳过真实 API 调用
+
+覆盖：
+ 1. rule_score 能力分高者优先
+ 2. pick_brain 排除已试过的脑（回归：fallback 不得挑回同一个失败脑）
+ 3. parse_plan 拒绝未知 brain_id（不无条件相信大脑）
+ 4. parse_plan 接受合法计划（容错 markdown 围栏）
+ 5. 硬护栏拦截危险命令
+ 6. 端到端 fallback：高分失败脑 → 自动换低分成功脑（模拟）
+ 7. 全员失败 → run() 干净返回 False
+ 8. 集成：高分失败脑 → fallback 到真实 GLM 脑拿到真答案
+ 9. acceptance_check 机检验收：引号字面值命中/缺失/无引号放行
+10. 验收不达标视同失败：答案缺关键结果 → 自动换到达标脑（模拟）
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)
+
+from multi_brain.brains.base import Brain                    # noqa: E402
+from multi_brain.brains.glm_cli import GLMBrain              # noqa: E402
+from multi_brain.result import BrainResult                   # noqa: E402
+from multi_brain.dispatcher import rule_score, pick_brain    # noqa: E402
+from multi_brain.tasks import Task, parse_plan               # noqa: E402
+from multi_brain.execution.guards import check_command, Decision  # noqa: E402
+import multi_brain.main as mbmain                            # noqa: E402
+
+PASS, FAIL = 0, 0
+
+
+def check(name: str, cond: bool, detail: str = ""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ✓ {name}")
+    else:
+        FAIL += 1
+        print(f"  ✗ {name}  {detail}")
+
+
+# ---------- 假脑 ----------
+
+class FakeFailBrain(Brain):
+    def __init__(self, brain_id, capability):
+        super().__init__(brain_id, capability)
+        self.calls = 0
+
+    async def ask(self, prompt, timeout=300):
+        self.calls += 1
+        return BrainResult.failure(self.brain_id, "人为弄挂")
+
+
+class FakeOKBrain(Brain):
+    def __init__(self, brain_id, capability, answer="fake answer"):
+        super().__init__(brain_id, capability)
+        self.calls = 0
+        self._answer = answer
+
+    async def ask(self, prompt, timeout=300):
+        self.calls += 1
+        return BrainResult.success(self.brain_id, self._answer, 100)
+
+
+HI = {"coding": 0.99, "reasoning": 0.99, "web": 0.0, "reliability": 0.99,
+      "latency_ms": 100, "cost_score": 0}
+LO = {"coding": 0.50, "reasoning": 0.50, "web": 0.0, "reliability": 0.50,
+      "latency_ms": 900, "cost_score": 1}
+
+
+# ---------- 用例 ----------
+
+def t1_score_prefers_capability():
+    task = Task(goal="x", requires_code=True)
+    hi, lo = FakeOKBrain("hi", HI), FakeOKBrain("lo", LO)
+    check("rule_score 能力高者分高", rule_score(task, hi) > rule_score(task, lo))
+
+
+def t2_pick_excludes_tried():
+    task = Task(goal="x", requires_code=True)
+    hi, lo = FakeOKBrain("hi", HI), FakeOKBrain("lo", LO)
+    reg = {"hi": hi, "lo": lo}
+    first = pick_brain(task, reg)
+    second = pick_brain(task, reg, exclude={"hi"})
+    check("首选高分脑", first.brain_id == "hi")
+    check("排除后选下一个", second is not None and second.brain_id == "lo")
+    check("全排除后返回 None", pick_brain(task, reg, exclude={"hi", "lo"}) is None)
+
+
+def t3_parse_plan_rejects_unknown():
+    raw = '{"tasks":[{"id":"T1","goal":"g","brain_id":"不存在的脑","priority":1,"expected_seconds":30,"needs_execution":false,"acceptance":""}]}'
+    try:
+        parse_plan(raw, {"glm52", "chatgpt"})
+        check("拒绝未知 brain_id", False, "没有抛 ValueError")
+    except ValueError:
+        check("拒绝未知 brain_id", True)
+
+
+def t4_parse_plan_accepts_valid():
+    raw = '```json\n{"tasks":[{"id":"T1","goal":"g","brain_id":"glm52","priority":1,"expected_seconds":30,"needs_execution":false,"acceptance":"a"}]}\n```'
+    plan = parse_plan(raw, {"glm52"})
+    check("接受合法计划并剥掉围栏", len(plan.tasks) == 1 and plan.tasks[0].brain_id == "glm52")
+
+
+def t5_guards_block():
+    d1, _ = check_command("rm -rf /c/Windows/System32")
+    d2, _ = check_command("format D:")
+    d3, _ = check_command("python task.py")
+    check("拦截删系统目录", d1 is Decision.BLOCK)
+    check("拦截格式化", d2 is Decision.BLOCK)
+    check("放行正常命令", d3 is Decision.EXECUTE)
+
+
+def t6_fallback_end_to_end():
+    fail, ok = FakeFailBrain("fake_hi", HI), FakeOKBrain("fake_lo", LO)
+    reg = {"fake_hi": fail, "fake_lo": ok}
+    with tempfile.TemporaryDirectory() as td:
+        mbmain.RUNS = os.path.join(td, "runs.jsonl")
+        result = asyncio.run(mbmain.run("测试任务", use_router=False,
+                                        registry=reg, quiet=True))
+    check("整体成功", result is True)
+    check("失败脑只被调 1 次（没重复死磕）", fail.calls == 1, f"calls={fail.calls}")
+    check("成功脑被调 1 次", ok.calls == 1)
+
+
+def t7_all_fail_returns_false():
+    a, b = FakeFailBrain("a", HI), FakeFailBrain("b", LO)
+    reg = {"a": a, "b": b}
+    with tempfile.TemporaryDirectory() as td:
+        mbmain.RUNS = os.path.join(td, "runs.jsonl")
+        result = asyncio.run(mbmain.run("测试任务", use_router=False,
+                                        registry=reg, quiet=True))
+    check("全员失败返回 False", result is False)
+    check("两个脑都试过", a.calls == 1 and b.calls == 1)
+
+
+def t8_integration_real_glm():
+    fail = FakeFailBrain("fake_hi", HI)
+    glm = GLMBrain("glm52", LO)
+    reg = {"fake_hi": fail, "glm52": glm}
+    with tempfile.TemporaryDirectory() as td:
+        mbmain.RUNS = os.path.join(td, "runs.jsonl")
+        result = asyncio.run(mbmain.run(
+            "回答两个字：收到", use_router=False, registry=reg, quiet=True))
+    check("失败脑挂了之后真实 GLM 接住了", result is True, "集成 fallback 失败")
+    check("真实 GLM 被调 1 次", fail.calls == 1)
+
+
+def t9_acceptance_check():
+    ok1, _ = mbmain.acceptance_check('输出包含 "56"', "算完了，答案是 56")
+    ok2, missing = mbmain.acceptance_check('输出包含 "56"', "算完了，答案是 57")
+    ok3, _ = mbmain.acceptance_check("没有引号就没有机检项", "whatever")
+    check("验收字面值命中", ok1)
+    check("验收字面值缺失且报告缺失项", not ok2 and missing == ["56"])
+    check("无引号验收直接放行", ok3)
+
+
+def t10_acceptance_fail_triggers_fallback():
+    # 假总调度：返回带引号验收标准的计划；坏脑答案缺关键结果 → 必须换脑
+    plan_json = ('{"tasks":[{"id":"T1","goal":"g","brain_id":"bad",'
+                 '"priority":1,"expected_seconds":30,"needs_execution":false,'
+                 '"acceptance":"输出包含 \\"MAGIC\\""}]}')
+    router = FakeOKBrain("chatgpt", dict(LO, latency_ms=10**9), answer=plan_json)
+    bad = FakeOKBrain("bad", HI, answer="随便一个不含关键结果的回答")
+    good = FakeOKBrain("good", LO, answer="完成，MAGIC 已输出")
+    reg = {"chatgpt": router, "bad": bad, "good": good}
+    # 假脑 id 不得污染真实 brains.json，测试期间把写回换成空操作
+    orig = mbmain.update_capability
+    mbmain.update_capability = lambda *a, **k: None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            mbmain.RUNS = os.path.join(td, "runs.jsonl")
+            result = asyncio.run(mbmain.run("测试验收", use_router=True,
+                                            registry=reg, quiet=True))
+    finally:
+        mbmain.update_capability = orig
+    check("验收不达标换脑后整体成功", result is True)
+    check("不达标脑只被调 1 次", bad.calls == 1, f"calls={bad.calls}")
+    check("达标脑补位 1 次", good.calls == 1, f"calls={good.calls}")
+
+
+def main():
+    offline = "--offline" in sys.argv
+    print("multi_brain 测试集")
+    t1_score_prefers_capability()
+    t2_pick_excludes_tried()
+    t3_parse_plan_rejects_unknown()
+    t4_parse_plan_accepts_valid()
+    t5_guards_block()
+    t6_fallback_end_to_end()
+    t7_all_fail_returns_false()
+    if offline:
+        print("  - t8 集成用例跳过（--offline）")
+    else:
+        t8_integration_real_glm()
+    t9_acceptance_check()
+    t10_acceptance_fail_triggers_fallback()
+    print(f"\n{PASS} 过 / {FAIL} 挂")
+    sys.exit(0 if FAIL == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()
