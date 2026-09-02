@@ -62,6 +62,22 @@ ChatGPT 给每个子任务写 `acceptance` 文本。约定：**引号包裹的�
 传输层失败 → 不记质量分（只记成功率），EMA(alpha=0.2) 写入画像的 `quality` 字段，
 并参与规则评分（`rule_score` 里 quality×20）。
 
+## 可靠性双机制 + 登录态巡检（2026-09-02 ChatGPT 拍板）
+
+职责分开：**success_rate 影响「选谁」，熔断决定「现在还能不能选」**。
+
+- `rule_score` 含 `success_rate×30`（EMA 近期加权，慢性降权）
+- **CircuitBreaker**（`dispatcher.py`，内存 only，绝不写 brains.json）：
+  3 连败 → OPEN 5min；HALF_OPEN 试探失败 → 冷却翻倍（10/20/40/60min 上限）；
+  `AUTH_EXPIRED`（登录过期）→ 直接 OPEN 30min；成功一次 → 立即复位。
+  `pick_brain` 跳过 OPEN 中的脑（即使 ChatGPT prefer 也不尊重，防每轮白烧 30s）。
+- **登录态日检** `health_check.py`：复用 VERIFY_URLS 只读巡检 8 站，写
+  `data/runtime/brain_health.json`（运行态文件，已 gitignore）；
+  `run()` 启动时把 AUTH_EXPIRED 的脑联动熔断（`last_success` 防旧巡检覆盖新成功）。
+  已注册 WorkBuddy 每日 09:00 自动化跑巡检 + 告警。
+- 运行链路对比：以前「claude 登录失效 → 每轮白烧 30s → fallback」，
+  现在「日检发现 AUTH_EXPIRED → 熔断 → 调度根本不选它」。
+
 ## 文件
 
 | 文件 | 职责 |
@@ -91,6 +107,8 @@ ChatGPT 给每个子任务写 `acceptance` 文本。约定：**引号包裹的�
   「高分失败脑 → 自动换低分成功脑」「失败脑只调 1 次不死磕」「真实 GLM 接住 fallback」
 - ✅ **验收驱动换脑**：答案缺 acceptance 引号字面值 → 视同失败自动换下一个脑
   （t9/t10 用例）；质量分 EMA 写回画像并参与评分
+- ✅ **熔断 + 巡检联动**（t11 + 实测）：3 连败 OPEN / AUTH_EXPIRED 立即 OPEN /
+  成功复位 / 冷却翻倍；巡检判 claude AUTH_EXPIRED 后 prefer=claude 被跳过改选 qwen
 - ✅ 能力画像 EMA 回写
 
 ## 测试
