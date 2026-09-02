@@ -6,6 +6,10 @@ group: normal
 # url_match 保持宽匹配方便跟随站内跳转。
 url: https://chatglm.cn/
 url_match: ["chatglm.cn"]
+# 2026-09-03：同 claude——session_urls.json 里残留的
+# https://chatglm.cn/main/alltoolsdetail?... 会盖掉上面的首页设置。
+# 而 alltoolsdetail 正是必弹滑块的那个页面，等于改了白改。关掉会话复用。
+session_reuse: false
 # 2026-08-31 实测：/main 是门户落地页，输入框不在首屏 DOM（textarea=0），
 # 点击"新对话"后才渲染（textarea=1, placeholder 恢复）。
 # ready_function 15s 轮询：没有 textarea 就幂等点击"新对话"（有则直接过，不会重复建会话）。

@@ -68,6 +68,11 @@ class SessionManager:
         """返回要复用的会话 URL；若已触顶需轮换则清除记录并返回 None（调用方开新会话）。"""
         if not self.enabled:
             return None
+        # CF 高危站点（session_reuse: false）永不复用深链：ensure_page 的优先级是
+        # remembered_session > adapter.url，一旦这里返回深链，yaml 里绕 CF 的根首页
+        # 就被整个盖掉。详见 agents/registry.py Adapter.session_reuse。
+        if not getattr(adapter, "session_reuse", True):
+            return None
         rec = self._sessions.get(adapter.name)
         if not rec or "url" not in rec:
             return None
@@ -98,6 +103,10 @@ class SessionManager:
     def remember_session(self, adapter: Adapter, url: str, *, reply_chars: int = 0):
         """一轮成功回复后写回：更新 url、turns+1、chars+reply_chars。"""
         if not self.enabled or not is_chat_url(url):
+            return
+        # 写侧同样要挡：只删 session_urls.json 里的深链只能顶一轮，
+        # 下次成功回复后又会把深链写回来，下轮再撞 CF。必须读写两侧一起关。
+        if not getattr(adapter, "session_reuse", True):
             return
         rec = self._sessions.get(adapter.name, {})
         rec["url"] = url

@@ -35,6 +35,27 @@ class Adapter:
         return str(self.__dict__.get("role") or "worker").strip().lower()
 
     @property
+    def session_reuse(self) -> bool:
+        """是否允许记忆 / 复用「历史会话深链」（默认允许）。
+
+        【2026-09-03 修 · 绕 CF 的第 7 个入口，前 6 个都白改了】
+        claude.yaml / chatglm.yaml 已把 `url` 上提到根首页来绕 Turnstile，但
+        `pool.ensure_page` 的取址优先级是 **remembered_session > adapter.url**
+        （pool.py:693 先 goto(resume)，只有失败才落到 714 的 goto(adapter.url)）。
+        于是 `state/session_urls.json` 里残留的
+          claude  -> https://claude.ai/chat/<uuid>
+          chatglm -> https://chatglm.cn/main/alltoolsdetail?...
+        会把首页改动**整个盖掉**——yaml 里的 url 永远不被执行，照样撞 CF。
+        光删 json 只能顶一次：下轮一旦成功，remember_session 又把深链写回来。
+
+        所以给 CF 高危站点一个开关：`session_reuse: false`。
+        代价是这些站每轮都开新会话（无跨轮上下文），换来入口地址完全可控、
+        永远只走不触发验证的根首页。对 claude/chatglm 这两个本来就进不去的脑，
+        「能用但无记忆」严格优于「有记忆但打不开」。
+        """
+        return bool(self.__dict__.get("session_reuse", True))
+
+    @property
     def info(self) -> str:
         """用于任务分解时的"专业方向参考"，有 info 就写，否则返回默认分类。"""
         return self.__dict__.get("info") or {

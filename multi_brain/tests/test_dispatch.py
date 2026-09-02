@@ -261,6 +261,72 @@ def t12_health_into_circuit():
         _CIRCUITS.clear()
 
 
+def t13_session_reuse_flag():
+    """CF 高危站点关掉会话深链复用（读写两侧都要挡）。
+
+    回归的是一个"改了 6 处却全白改"的坑：claude/chatglm 的 yaml url 已上提到
+    根首页绕 Turnstile，但 pool.ensure_page 的取址优先级是
+    remembered_session > adapter.url，session_urls.json 里残留的深链
+    （claude.ai/chat/<uuid>、chatglm.cn/main/alltoolsdetail?...）会把首页
+    改动整个盖掉，照样撞 CF。且光删 json 只能顶一轮——下次成功后写侧又写回来。
+    """
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    from agents.registry import Adapter                        # noqa: E402
+    from browser.session import SessionManager, is_chat_url    # noqa: E402
+
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    os.unlink(path)
+    try:
+        sm = SessionManager(enabled=True, max_turns=99, max_chars=10**9,
+                            state_path=path)
+        normal = Adapter({"name": "kimi", "url": "https://www.kimi.com/"})
+        cf_risk = Adapter({"name": "claude", "url": "https://claude.ai/",
+                           "session_reuse": False})
+
+        check("session_reuse 默认为 True（不影响其余站点）", normal.session_reuse)
+        check("显式 false 能读到", cf_risk.session_reuse is False)
+
+        # 写侧：正常站点记得住，CF 站点写不进去
+        sm.remember_session(normal, "https://www.kimi.com/chat/abc", reply_chars=10)
+        sm.remember_session(cf_risk, "https://claude.ai/chat/deadbeef", reply_chars=10)
+        check("正常站点仍记忆会话", sm.remembered_session(normal) is not None)
+        check("CF 站点写侧被挡（深链不落盘）", sm.peek(cf_risk) is None)
+
+        # 读侧：即使有人手工往 json 塞了深链，也不许复用
+        sm._sessions["claude"] = {"url": "https://claude.ai/chat/manual",
+                                  "turns": 1, "chars": 1}
+        sm._save()
+        check("CF 站点读侧被挡（手工塞的深链也不复用）",
+              sm.remembered_session(cf_risk) is None)
+
+        # 双保险：确认深链本身是会被 is_chat_url 认成"可记忆"的，
+        # 即挡住它靠的是 session_reuse 而不是碰巧不匹配
+        check("深链确实属于 is_chat_url（证明挡住靠的是开关本身）",
+              is_chat_url("https://claude.ai/chat/deadbeef"))
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+
+
+def t14_cf_adapters_have_reuse_off():
+    """真实 yaml 断言：claude/chatglm 必须是首页入口 + 关闭会话复用。"""
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    import yaml as _yaml                                        # noqa: E402
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    for site, home in (("claude", "https://claude.ai/"),
+                       ("chatglm", "https://chatglm.cn/")):
+        p = os.path.join(root, "config", "adapters", f"{site}.yaml")
+        cfg = _yaml.safe_load(open(p, encoding="utf-8"))
+        check(f"{site}.yaml 入口是根首页", cfg.get("url") == home,
+              f"实际 {cfg.get('url')}")
+        check(f"{site}.yaml 已关会话复用", cfg.get("session_reuse") is False,
+              f"实际 {cfg.get('session_reuse')}")
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -279,6 +345,8 @@ def main():
     t10_acceptance_fail_triggers_fallback()
     t11_circuit_breaker()
     t12_health_into_circuit()
+    t13_session_reuse_flag()
+    t14_cf_adapters_have_reuse_off()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 

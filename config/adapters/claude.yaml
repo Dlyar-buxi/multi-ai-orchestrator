@@ -6,6 +6,11 @@ group: private
 url: https://claude.ai/
 url_match: ["claude.ai"]
 login_hints: ["/login", "/signin"]
+# 2026-09-03：只改上面的 url 还不够。ensure_page 取址优先级是
+# remembered_session > adapter.url，session_urls.json 里残留的
+# https://claude.ai/chat/<uuid> 会把首页改动整个盖掉、照样撞 CF。
+# 关掉会话复用：每轮从根首页开新会话，牺牲跨轮上下文换取入口地址可控。
+session_reuse: false
 # ChatGPT P1 建议：Claude tiptap 等 React 初始化后再写入
 # —— 等 contenteditable=true 元素出现且 innerText !== undefined（React 把 DOM 挂载且注入状态）
 ready_function: |
