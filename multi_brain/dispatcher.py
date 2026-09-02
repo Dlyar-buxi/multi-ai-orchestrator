@@ -3,8 +3,19 @@
 两层分工（ChatGPT 咨询结论）：
 - ChatGPT 高层：拆任务、指定 brain_id（严格 JSON 契约，白名单校验）
 - 本地规则层：它不可用/输出不合格时兜底；执行阶段按评分在具体脑之间 fallback
+
+可靠性双机制（2026-09-02 ChatGPT 拍板，职责分开）：
+- success_rate ×30 进 rule_score → 影响「选谁」（EMA 近期加权，慢性降权）
+- CircuitBreaker 连败熔断 → 决定「现在还能不能选」（防每轮白烧失败脑的耗时）
+运行态只存内存，**绝不写 brains.json**（画像是画像，运行态是运行态）。
 """
 from __future__ import annotations
+
+import json
+import os
+import time
+from dataclasses import dataclass
+from datetime import datetime
 
 from .brains.base import Brain
 from .tasks import (Task, DispatchPlan, ROUTER_PROMPT,
@@ -12,7 +23,7 @@ from .tasks import (Task, DispatchPlan, ROUTER_PROMPT,
 
 
 def rule_score(task: Task, brain: Brain) -> float:
-    """规则式打分：能力匹配加分，延迟与成本减分，可靠性加权。"""
+    """规则式打分：能力匹配加分，延迟与成本减分，可靠性/质量/成功率加权。"""
     c = brain.capability
     score = 0.0
     if task.requires_code:
@@ -22,10 +33,95 @@ def rule_score(task: Task, brain: Brain) -> float:
     if task.requires_web:
         score += c.get("web", 0) * 20
     score += c.get("reliability", 0) * 10
-    score += c.get("quality", 0.8) * 20      # 验收驱动的历史质量分（EMA 写回）
+    score += c.get("quality", 0.8) * 20       # 验收驱动的历史质量分（EMA 写回）
+    score += c.get("success_rate", 0.8) * 30  # 近期成功率（EMA，慢性降权）
     score -= c.get("latency_ms", 0) / 1000.0
     score -= c.get("cost_score", 0)
     return score
+
+
+# ---------- 连败熔断（CircuitBreaker，内存 only） ----------
+# ChatGPT 拍板参数：3 连败 → OPEN 5min；HALF_OPEN 试探失败 → 冷却翻倍
+# （10/20/40/60min 上限）；AUTH_EXPIRED → 直接 OPEN 30min；成功一次 → 立即复位。
+
+@dataclass
+class Circuit:
+    failures: int = 0
+    opened_at: float | None = None     # time.time()；None = CLOSED
+    cooldown_s: int = 300
+    last_success: float = 0.0          # 最近一次成功时刻（巡检联动防旧数据覆盖新成功）
+
+    def available(self) -> bool:
+        """CLOSED 或冷却结束（HALF_OPEN 允许一次试探）→ 可用。"""
+        if self.opened_at is None:
+            return True
+        return (time.time() - self.opened_at) >= self.cooldown_s
+
+    def success(self):
+        self.failures = 0
+        self.opened_at = None
+        self.cooldown_s = 300
+        self.last_success = time.time()
+
+    def failure(self, auth_expired: bool = False):
+        if auth_expired:
+            # 登录态失效：连败没意义，直接 OPEN 30min（等用户/巡检恢复）
+            self.failures += 1
+            self.opened_at = time.time()
+            self.cooldown_s = 1800
+            return
+        self.failures += 1
+        if self.opened_at is not None:
+            # HALF_OPEN 试探失败 → 立刻再 OPEN，冷却翻倍（上限 60min）
+            self.opened_at = time.time()
+            self.cooldown_s = min(self.cooldown_s * 2, 3600)
+        elif self.failures >= 3:
+            self.opened_at = time.time()   # 首次 OPEN，冷却保持 300s
+
+
+_CIRCUITS: dict[str, Circuit] = {}
+
+
+def circuit_for(brain_id: str) -> Circuit:
+    if brain_id not in _CIRCUITS:
+        _CIRCUITS[brain_id] = Circuit()
+    return _CIRCUITS[brain_id]
+
+
+def circuit_available(brain_id: str) -> bool:
+    return circuit_for(brain_id).available()
+
+
+def record_success(brain_id: str):
+    circuit_for(brain_id).success()
+
+
+def record_failure(brain_id: str, auth_expired: bool = False):
+    circuit_for(brain_id).failure(auth_expired=auth_expired)
+
+
+def load_health_into_circuits(path: str):
+    """每日巡检结果 → 熔断联动：AUTH_EXPIRED 的脑按巡检时刻 OPEN 30min。
+
+    只当巡检时刻晚于该脑最近一次成功时才生效——防止「巡检后用户已重导 cookie
+    且已有成功记录」被旧巡检数据重新熔断（自恢复优先）。
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    for brain_id, h in (data or {}).items():
+        if not isinstance(h, dict) or h.get("status") != "AUTH_EXPIRED":
+            continue
+        try:
+            checked = datetime.fromisoformat(h["checked_at"]).timestamp()
+        except Exception:
+            continue
+        c = circuit_for(brain_id)
+        if checked > c.last_success:
+            c.opened_at = checked
+            c.cooldown_s = 1800
 
 
 def pick_brain(task: Task, registry: dict[str, Brain],
@@ -37,13 +133,16 @@ def pick_brain(task: Task, registry: dict[str, Brain],
     exclude 是本轮已经试过（且失败）的脑——**必须排除**，
     否则 fallback 会把同一个失败脑再挑回来，循环直接退出，
     根本轮不到其他候选（2026-09-02 实测前代码评审发现）。
+    熔断 OPEN 中的脑同样跳过（防每轮白烧 30s 级失败耗时）。
     """
     exclude = exclude or set()
     if (prefer and prefer in registry
-            and registry[prefer].available and prefer not in exclude):
+            and registry[prefer].available and prefer not in exclude
+            and circuit_available(prefer)):
         return registry[prefer]
     candidates = [(rule_score(task, b), b) for b in registry.values()
-                  if b.available and b.brain_id not in exclude]
+                  if b.available and b.brain_id not in exclude
+                  and circuit_available(b.brain_id)]
     if not candidates:
         return None
     return max(candidates, key=lambda x: x[0])[1]

@@ -22,9 +22,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from multi_brain.tasks import Task
 from multi_brain.registry import build_registry, brain_ids_for_router, load_capabilities, DATA
-from multi_brain.dispatcher import route, pick_brain
+from multi_brain.dispatcher import (route, pick_brain,
+                                    record_success, record_failure,
+                                    load_health_into_circuits)
 from multi_brain.execution.workbuddy import WorkBuddy
 from multi_brain.execution.guards import Decision
+from multi_brain.brains.base import BrainState
 from multi_brain.brains.web_brain import shutdown_browsers
 
 RUNS = os.path.join(DATA, "runs.jsonl")
@@ -90,6 +93,8 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
     else:
         # 测试注入 registry 时，白名单从注入的脑推导
         valid_ids = list(registry.keys()) + ["workbuddy"]
+    # 每日巡检联动：AUTH_EXPIRED 的脑直接熔断 OPEN，调度不再白烧它
+    load_health_into_circuits(os.path.join(DATA, "runtime", "brain_health.json"))
     task = Task(
         goal=goal,
         requires_code=True,
@@ -171,6 +176,14 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
                 accepted, missing = acceptance_check(st.acceptance, result.answer)
                 q = 1.0 if accepted else 0.0   # 拿到答案才有质量信号
             update_capability(brain.brain_id, result.ok, result.latency_ms, quality=q)
+            # 熔断记账：成功+验收过 → 复位；失败/不达标 → 连败 +1（登录过期直接 OPEN 30min）
+            if result.ok and accepted:
+                record_success(brain.brain_id)
+            else:
+                auth_exp = (brain.state == BrainState.AUTH_EXPIRED
+                            or "loginexpired" in (result.error or "").lower()
+                            or "登录过期" in (result.error or ""))
+                record_failure(brain.brain_id, auth_expired=auth_exp)
             trace.append({"subtask": st.id, "brain": brain.brain_id, "ok": result.ok,
                           "latency_ms": result.latency_ms, "error": result.error,
                           "accepted": accepted, "acceptance_missing": missing,

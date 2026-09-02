@@ -29,7 +29,9 @@ sys.path.insert(0, ROOT)
 from multi_brain.brains.base import Brain                    # noqa: E402
 from multi_brain.brains.glm_cli import GLMBrain              # noqa: E402
 from multi_brain.result import BrainResult                   # noqa: E402
-from multi_brain.dispatcher import rule_score, pick_brain    # noqa: E402
+from multi_brain.dispatcher import (rule_score, pick_brain,          # noqa: E402
+                                    circuit_for, record_success,
+                                    record_failure, _CIRCUITS)
 from multi_brain.tasks import Task, parse_plan               # noqa: E402
 from multi_brain.execution.guards import check_command, Decision  # noqa: E402
 import multi_brain.main as mbmain                            # noqa: E402
@@ -187,6 +189,36 @@ def t10_acceptance_fail_triggers_fallback():
     check("达标脑补位 1 次", good.calls == 1, f"calls={good.calls}")
 
 
+def t11_circuit_breaker():
+    _CIRCUITS.clear()   # 全局熔断状态隔离，测试间互不影响
+    task = Task(goal="x", requires_code=True)
+    hi, lo = FakeOKBrain("cb_hi", HI), FakeOKBrain("cb_lo", LO)
+    reg = {"cb_hi": hi, "cb_lo": lo}
+    # 3 连败 → OPEN → prefer 也被跳过，直接选下一个脑
+    for _ in range(3):
+        record_failure("cb_hi")
+    got = pick_brain(task, reg, prefer="cb_hi")
+    check("3 连败熔断：prefer 高分脑被跳过", got is not None and got.brain_id == "cb_lo")
+    # AUTH_EXPIRED → 不等 3 连败直接 OPEN
+    record_failure("cb_lo", auth_expired=True)
+    check("AUTH_EXPIRED 立即熔断（无候选）", pick_brain(task, reg) is None)
+    # 成功一次 → 立即复位
+    record_success("cb_hi")
+    got = pick_brain(task, reg, prefer="cb_hi")
+    check("成功一次立即复位", got is not None and got.brain_id == "cb_hi")
+    # 冷却结束 → HALF_OPEN 允许试探
+    c = circuit_for("cb_lo")
+    c.opened_at -= 9999
+    check("冷却结束允许试探", circuit_for("cb_lo").available())
+    # HALF_OPEN 试探失败 → 再 OPEN 且冷却翻倍
+    old_cd = c.cooldown_s
+    record_failure("cb_lo")
+    check("试探失败再 OPEN 且冷却翻倍",
+          circuit_for("cb_lo").cooldown_s == min(old_cd * 2, 3600)
+          and not circuit_for("cb_lo").available())
+    _CIRCUITS.clear()
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -203,6 +235,7 @@ def main():
         t8_integration_real_glm()
     t9_acceptance_check()
     t10_acceptance_fail_triggers_fallback()
+    t11_circuit_breaker()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 
