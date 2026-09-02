@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -28,6 +29,11 @@ from multi_brain.dispatcher import (route, pick_brain,
 from multi_brain.execution.workbuddy import WorkBuddy
 from multi_brain.execution.guards import Decision
 from multi_brain.brains.base import BrainState
+
+
+def repo_root() -> str:
+    """多脑框架仓库根（multi_brain/ 的上一级）。"""
+    return str(Path(__file__).resolve().parent.parent)
 from multi_brain.brains.web_brain import shutdown_browsers
 
 RUNS = os.path.join(DATA, "runs.jsonl")
@@ -96,6 +102,21 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
         valid_ids = list(registry.keys()) + ["workbuddy"]
     # 每日巡检联动：AUTH_EXPIRED 的脑直接熔断 OPEN，调度不再白烧它
     load_health_into_circuits(os.path.join(DATA, "runtime", "brain_health.json"))
+    # 启动自检：把「静态配置 + 运行态会话」合成为最终生效入口并打印来源，
+    # 一眼可见"yaml 改了但被运行态深链无声盖掉"这类隐性 bug（2026-09-03 踩过）
+    try:
+        from browser.session import SessionManager
+        from multi_brain.effective_config import effective_config
+        from agents.registry import Registry as AdapterRegistry
+        _sm = SessionManager(
+            enabled=True, max_turns=40, max_chars=200000,
+            state_path=os.path.join(repo_root(), "state", "session_urls.json"))
+        # 注意：上面的 registry 是 Brain 对象（url 在底层 Adapter 上），
+        # 自检要的是 raw 适配器（含 url / session_reuse），单独加载。
+        _adapters = AdapterRegistry(os.path.join(repo_root(), "config", "adapters"))
+        effective_config(_adapters, _sm)
+    except Exception as e:  # 自检只是可观测性，绝不阻塞主流程
+        print(f"[effective_config] 自检跳过：{e}")
     task = Task(
         goal=goal,
         requires_code=True,
