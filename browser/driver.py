@@ -533,8 +533,11 @@ class WebAgentDriver:
         → 误 ack / 误把旧块当新回复）。无 id（旧页面/部分站点）时调用方退化为 count 比较。
         """
         try:
+            # 【修复 2026-08-31】只收 assistant 块的 id：排除我们自己刚发送的 user 消息
+            # （user 块也有 data-message-id，旧写法 new_ids 恒为 2 个 → len!=1 → E0 永不锁定）
             res = await page.evaluate(
-                "() => { const els = document.querySelectorAll('[data-message-id]');"
+                "() => { const els = document.querySelectorAll("
+                "  '[data-message-id]:not([data-message-author-role=\"user\"])');"
                 " const out = []; for (const e of els) {"
                 "   const id = e.getAttribute('data-message-id'); if (id) out.push(id); }"
                 " return out; }"
@@ -753,7 +756,18 @@ class WebAgentDriver:
                 # 且黑板要求的 ```json 包裹结构化数据根本解析不出来。
                 # 改成 DOM → Markdown 保真抽取，innerText 降级为兜底。
                 text = self._clean(await extract_markdown_safe(el, el.inner_text))
-                if text and not self.NOISE_RE.match(text[:60]):
+                if text:
+                    m = self.NOISE_RE.match(text[:60])
+                    if m:
+                        # 【修复 2026-08-31】前缀命中 ≠ 纯噪声块：Claude 新版每条回复
+                        # inner_text 都以 "Claude responded: " 开头（实测 dump 确认），
+                        # 旧逻辑整块丢弃 → _last_nonempty_text 恒空 → 指纹判据永不成立
+                        # → claude 100% 假超时。改为剥掉噪声前缀看正文：有实质内容返回
+                        # 剥前缀文本，正文为空（真操作栏/时间戳行）才跳过。
+                        # 噪声前缀最长 26 字符 < 60，m.end() 即前缀长度，切片安全。
+                        text = text[m.end():].strip()
+                        if not text:
+                            continue
                     return text
             except PWTimeout:
                 continue
@@ -1062,7 +1076,11 @@ class WebAgentDriver:
         deadline = time.monotonic() + timeout_ms / 1000.0
         while time.monotonic() < deadline:
             # ① 最强：message-id 差集出现恰好 1 个新 id = 本次发送已落库（抗 DOM 重排）
-            if anchor_ids is not None:
+            # 【2026-09-02 修复】判定从 `is not None` 改为真值：ask() 恒传 anchor["message_ids"]，
+            # 无 id 能力站点（qwen/deepseek，_message_ids 恒空）拿到的是**空集**——空集不是
+            # "该站有 id 能力"，若走①分支差集恒空、count 兜底被 else 禁用、box 又被占位符
+            # 顶住 → 三信号全灭，qwen 100% SendAckTimeout（消息其实已提交）。空集回退 count 路径。
+            if anchor_ids:
                 try:
                     new_ids = (await self._message_ids(page)) - anchor_ids
                     if len(new_ids) == 1:
@@ -1324,8 +1342,20 @@ class WebAgentDriver:
                             # 其余（含 no-signal 的 2.5s 可疑停顿）：不完成，继续等（E1 核心）
 
             # B. 指纹判据 —— 没有新文本就啥也不评
+            # 【修复 2026-08-31】单靠 text != anchor_text 会漏检"同内容新回复"：
+            # 连续 probe 都发"只回复两个字：收到"，每次回复都是"收到" == anchor_text
+            # → 恒判无新回复 → 120s/300s 假超时（live 实测 count 4→5、文本恒等）。
+            # 补 count 维度：块数涨(> baseline)即接受该文本（hydration 虚高场景
+            # count 可能不涨，则由 text != anchor_text 兜底——两判据互补）。
             text = await self._last_nonempty_text(page, baseline)
-            if not (text and text != anchor_text):
+            new_by_count = False
+            if text is not None:
+                try:
+                    new_by_count = await page.locator(
+                        self.adapter.assistant_selectors[0]).count() > baseline
+                except Exception:
+                    new_by_count = False
+            if not (text and (text != anchor_text or new_by_count)):
                 await asyncio.sleep(self.poll_ms / 1000)
                 continue
 
