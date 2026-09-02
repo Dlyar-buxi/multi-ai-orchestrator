@@ -64,7 +64,7 @@ YAML 字段 / 代码改动点」，越具体越好（尤其是你自己的 chatg
 │          5. "div[contenteditable='true']#prompt-textarea" (Chromium 时代桌面版兜底)
 │          6. "div.ProseMirror[contenteditable='true']"
 │        assistant_selectors："[data-message-author-role='assistant'] .markdown" 兜底 assistant role 整块
-│     chatglm.yaml：url=https://chatglm.cn/main/alltoolsdetail?lang=zh（绕过首页 JS 重定向）；
+│     chatglm.yaml：url=https://chatglm.cn/（根首页；旧 alltoolsdetail 深链总弹 CF 验证已废弃，2026-09-03 再上提到根首页避开 Turnstile）；
 │        input_selectors: textarea.scroll-display-none 兜底 textarea；assistant=.markdown-body
 │     其余 6 个结构同上：输入框候选列表 + 发送按钮/回车 + 助手选择器 + 可选 mode 切换
 │

@@ -51,7 +51,7 @@ async def inject(cookies):
         print(f"已注入 {len(cookies)} 个 cookie 到 private profile")
         # 立即验证登录态
         page = await ctx.new_page()
-        await page.goto("https://claude.ai/new", wait_until="domcontentloaded", timeout=45000)
+        await page.goto("https://claude.ai/", wait_until="domcontentloaded", timeout=45000)
         await asyncio.sleep(6)
         print(f"URL: {page.url}")
         print(f"标题: {await page.title()}")

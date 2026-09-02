@@ -1,9 +1,22 @@
 name: chatglm
 group: normal
 # 用户明确指示（2026-08-31）：main/alltoolsdetail 网址总是弹 Access Verification 滑块验证 → 废弃不用。
-# 换回主入口 /main（之前不用验证就能打开的打开方式）；url_match 保持宽匹配方便跟随站内跳转。
-url: https://chatglm.cn/main
+# 2026-09-03 进一步：本机 IP 被 CF 判为机器人、人工永远过不了 Turnstile，唯一活路是不触发验证。
+# 故入口再上提到根首页 /（与 health_check 一致）；首页不要求 cf_clearance，凭会话 cookie 直接进。
+# url_match 保持宽匹配方便跟随站内跳转。
+url: https://chatglm.cn/
 url_match: ["chatglm.cn"]
+# 2026-08-31 实测：/main 是门户落地页，输入框不在首屏 DOM（textarea=0），
+# 点击"新对话"后才渲染（textarea=1, placeholder 恢复）。
+# ready_function 15s 轮询：没有 textarea 就幂等点击"新对话"（有则直接过，不会重复建会话）。
+ready_function: |
+  () => {
+    if (document.querySelector('textarea')) return true;
+    const btn = [...document.querySelectorAll('button, a, div, span')]
+      .find(e => e.innerText && e.innerText.trim() === '新对话');
+    if (btn) { btn.click(); }
+    return !!document.querySelector('textarea');
+  }
 input_selectors:
   - "textarea.scroll-display-none"     # 实测命中
   - "textarea"

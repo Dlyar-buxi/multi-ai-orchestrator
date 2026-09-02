@@ -1,6 +1,9 @@
 name: claude
 group: private
-url: https://claude.ai/new
+# 2026-09-03 用户指示：/new 是应用内路由，Cloudflare 严格 bot 防护会弹 Turnstile，
+# 且本机 IP 被 CF 判定为机器人、人工永远过不了。改走根首页 /（与 health_check 一致），
+# 首页不要求 cf_clearance，凭会话 cookie 直接进，不触发验证。
+url: https://claude.ai/
 url_match: ["claude.ai"]
 login_hints: ["/login", "/signin"]
 # ChatGPT P1 建议：Claude tiptap 等 React 初始化后再写入
