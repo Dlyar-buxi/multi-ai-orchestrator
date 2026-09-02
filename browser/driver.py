@@ -1073,6 +1073,10 @@ class WebAgentDriver:
         任一不成立即误拒绝 SendAckTimeout，而消息其实已提交。现改为**任一可信信号 OR**：message-id 差集
         出现恰好 1 个新 id 即最强确认；count 涨 / box 清空为次弱确认；三者全无才超时。
         """
+        # 能力观测（2026-09-02 ChatGPT 裁决）：只观测不改逻辑——统计各站走哪条 ACK 路径，
+        # 若某站在 message_id/fallback 之间来回跳（能力不稳定）再处理。
+        print(f"[driver] {self.adapter.name} send-ack mode="
+              f"{'message_id' if anchor_ids else 'fallback'} ids={len(anchor_ids or ())}")
         deadline = time.monotonic() + timeout_ms / 1000.0
         while time.monotonic() < deadline:
             # ① 最强：message-id 差集出现恰好 1 个新 id = 本次发送已落库（抗 DOM 重排）
