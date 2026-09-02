@@ -100,8 +100,23 @@ def record_failure(brain_id: str, auth_expired: bool = False):
     circuit_for(brain_id).failure(auth_expired=auth_expired)
 
 
+# 巡检判定为「不可用」的状态 → 熔断冷却秒数。
+# 两者都是「代码无法自愈、必须人工介入」，所以同为 30min；分开写是为了
+# 以后若发现 CF 通常几十秒自愈、cookie 失效则要几小时，可以只改一个值。
+UNHEALTHY_COOLDOWN = {
+    "AUTH_EXPIRED": 1800,    # 凭证失效：等用户重导 cookie
+    "AUTH_CHALLENGE": 1800,  # 卡人机验证：等人工过验证或风控解除
+}
+
+
 def load_health_into_circuits(path: str):
-    """每日巡检结果 → 熔断联动：AUTH_EXPIRED 的脑按巡检时刻 OPEN 30min。
+    """每日巡检结果 → 熔断联动：不可用的脑按巡检时刻 OPEN（见 UNHEALTHY_COOLDOWN）。
+
+    两类都算不可用，但**原因不同、恢复动作也不同**，告警文案必须分开：
+    - AUTH_EXPIRED：凭证失效 → 用户重导 cookie 才能恢复
+    - AUTH_CHALLENGE：卡 Cloudflare/滑块 → 人工过一次验证（重导 cookie 无效）
+    2026-09-03 补上 CHALLENGE：此前只认 EXPIRED，claude 卡 CF 页却被巡检判健康，
+    调度照挑它、每次真实提问才撞 LoginExpired（详见 ISSUES.md「巡检 CF 假绿」）。
 
     只当巡检时刻晚于该脑最近一次成功时才生效——防止「巡检后用户已重导 cookie
     且已有成功记录」被旧巡检数据重新熔断（自恢复优先）。
@@ -112,7 +127,8 @@ def load_health_into_circuits(path: str):
     except Exception:
         return
     for brain_id, h in (data or {}).items():
-        if not isinstance(h, dict) or h.get("status") != "AUTH_EXPIRED":
+        status = h.get("status") if isinstance(h, dict) else None
+        if status not in UNHEALTHY_COOLDOWN:
             continue
         try:
             checked = datetime.fromisoformat(h["checked_at"]).timestamp()
@@ -121,7 +137,7 @@ def load_health_into_circuits(path: str):
         c = circuit_for(brain_id)
         if checked > c.last_success:
             c.opened_at = checked
-            c.cooldown_s = 1800
+            c.cooldown_s = UNHEALTHY_COOLDOWN[status]
 
 
 def pick_brain(task: Task, registry: dict[str, Brain],

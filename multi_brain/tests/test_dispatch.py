@@ -15,6 +15,9 @@
  8. 集成：高分失败脑 → fallback 到真实 GLM 脑拿到真答案
  9. acceptance_check 机检验收：引号字面值命中/缺失/无引号放行
 10. 验收不达标视同失败：答案缺关键结果 → 自动换到达标脑（模拟）
+11. 连败熔断：3 连败 OPEN / AUTH_EXPIRED 直开 / 成功复位 / 冷却翻倍
+12. 巡检三态联动：AUTH_CHALLENGE + AUTH_EXPIRED 进熔断，OK/UNKNOWN 不进，
+    且「巡检后已成功」不被旧巡检数据重新熔断
 """
 from __future__ import annotations
 
@@ -219,6 +222,45 @@ def t11_circuit_breaker():
     _CIRCUITS.clear()
 
 
+def t12_health_into_circuit():
+    """巡检三态 → 熔断联动（2026-09-03 补 AUTH_CHALLENGE，修 CF 假绿）。"""
+    import json
+    from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+    from multi_brain.dispatcher import load_health_into_circuits, UNHEALTHY_COOLDOWN
+
+    _CIRCUITS.clear()
+    ts = _dt.now(_tz(_td(hours=8))).isoformat(timespec="seconds")
+    data = {
+        "claude": {"status": "AUTH_CHALLENGE", "checked_at": ts, "title": "Just a moment..."},
+        "qwen": {"status": "AUTH_EXPIRED", "checked_at": ts, "title": "登录 - 千问"},
+        "kimi": {"status": "AUTH_OK", "checked_at": ts, "title": "Kimi"},
+        "doubao": {"status": "UNKNOWN", "checked_at": ts, "reason": "group 未启动"},
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False,
+                                     encoding="utf-8") as f:
+        json.dump(data, f)
+        path = f.name
+    try:
+        load_health_into_circuits(path)
+        check("AUTH_CHALLENGE 触发熔断（回归：曾被判健康）",
+              not circuit_for("claude").available())
+        check("AUTH_EXPIRED 触发熔断", not circuit_for("qwen").available())
+        check("CHALLENGE 冷却时长取自常量表",
+              circuit_for("claude").cooldown_s == UNHEALTHY_COOLDOWN["AUTH_CHALLENGE"])
+        check("AUTH_OK 不熔断", circuit_for("kimi").available())
+        check("UNKNOWN 不熔断（没查到≠不可用）", circuit_for("doubao").available())
+        # 自恢复优先：巡检之后该脑已成功过 → 不许被旧巡检数据重新熔断
+        record_success("claude")
+        load_health_into_circuits(path)
+        check("巡检后已有成功 → 不被旧数据重新熔断", circuit_for("claude").available())
+        # 文件不存在 / 内容坏 → 静默跳过，不炸调度
+        load_health_into_circuits(os.path.join(tempfile.gettempdir(), "no_such_health.json"))
+        check("健康文件缺失时静默跳过", circuit_for("kimi").available())
+    finally:
+        os.unlink(path)
+        _CIRCUITS.clear()
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -236,6 +278,7 @@ def main():
     t9_acceptance_check()
     t10_acceptance_fail_triggers_fallback()
     t11_circuit_breaker()
+    t12_health_into_circuit()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 

@@ -32,6 +32,18 @@ from .session import SessionManager
 
 CF_COOLDOWN_SEC = 900  # ChatGPT 建议：CF 挑战出现后整组下线 15 分钟，避免反复撞 CF 评分
 
+# 关掉 Firefox 的崩溃/会话恢复（2026-09-03 实测定位）：
+# profile 涨到 1.1GB 且残留 recovery.jsonlz4 时，Firefox 每次启动都去恢复崩溃前的
+# 全部标签页——其中含卡在 CF 验证页的 chatglm——握手 180s 都完不成，表现为
+# launch_persistent_context 超时；而同一个 Playwright firefox 用临时 profile 冷启动只要 0.8s。
+# 登录态存在 cookies.sqlite，与"恢复上次标签页"无关，关掉它不影响任何站点的登录态。
+NO_SESSION_RESTORE_PREFS = {
+    "browser.sessionstore.resume_from_crash": False,
+    "browser.sessionstore.max_resumed_crashes": 0,
+    "browser.startup.page": 0,              # 0=启动打开空白页，不恢复上次会话
+    "browser.startup.homepage": "about:blank",
+}
+
 
 class GroupBlocked(RuntimeError):
     """组处于 CF 冷却期等不可用状态。driver 收到后不做无谓重试，直接上抛。"""
@@ -219,6 +231,9 @@ class BrowserPool:
             kwargs["user_agent"] = g["user_agent"]
         if g.get("executable_path"):
             kwargs["executable_path"] = g["executable_path"]
+        if g["engine"] == "firefox":
+            # 见 NO_SESSION_RESTORE_PREFS 注释：崩溃恢复会让启动慢到超时，登录态不受影响
+            kwargs["firefox_user_prefs"] = dict(NO_SESSION_RESTORE_PREFS)
 
         # 启动 + 窗口可用性验证（最多 3 次）：new_page 失败 = 主窗口没起来 → 关掉重来
         last_err: Exception | None = None
