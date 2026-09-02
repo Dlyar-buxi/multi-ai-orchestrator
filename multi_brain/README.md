@@ -36,7 +36,13 @@ python -m multi_brain.main --no-router "用 Python 写 is_prime，带 docstring 
 
 # 只要大脑回答，不执行
 python -m multi_brain.main "解释一下什么是依赖注入"
+
+# 联网检索任务（web 维度参与打分，网页脑优先）
+python -m multi_brain.main --web "联网查今天的 AI 新闻，两个脑独立检索，一个脑汇总"
 ```
+
+现役脑（`data/brains.json` enabled）：**glm52**（API）、**chatgpt / qwen / deepseek / kimi**（网页）、
+claude（网页，cookie 过期熔断中）、workbuddy（执行端）。doubao/yuanbao/chatglm 已验证登录态，按需启用。
 
 用项目 Python（有 playwright）跑：`C:/Users/2013/AppData/Local/Python/pythoncore-3.14-64/python.exe`
 
@@ -109,6 +115,9 @@ ChatGPT 给每个子任务写 `acceptance` 文本。约定：**引号包裹的�
   （t9/t10 用例）；质量分 EMA 写回画像并参与评分
 - ✅ **熔断 + 巡检联动**（t11 + 实测）：3 连败 OPEN / AUTH_EXPIRED 立即 OPEN /
   成功复位 / 冷却翻倍；巡检判 claude AUTH_EXPIRED 后 prefer=claude 被跳过改选 qwen
+- ✅ **真实联网调度**（--web，134.9s）：ChatGPT 路由 T1 deepseek 独立检索 ✓（21s 首秀）
+  / T2 kimi（gate 超时 → fallback chatgpt ✓）/ T3 chatgpt 核验汇总 ✓；
+  链式上下文让 T3 拿到双份检索结果做去重
 - ✅ 能力画像 EMA 回写
 
 ## 测试
