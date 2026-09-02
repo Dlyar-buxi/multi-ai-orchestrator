@@ -85,6 +85,7 @@ def extract_python(text: str) -> str | None:
 
 
 async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
+              needs_web: bool = False,
               registry: dict | None = None, quiet: bool = False):
     trace: list[dict] = []
     if registry is None:
@@ -100,6 +101,7 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
         requires_code=True,
         requires_reasoning=True,
         requires_execution=needs_execution,
+        requires_web=needs_web,
     )
 
     def out(*a):
@@ -218,9 +220,10 @@ def main():
     ap.add_argument("goal", help="任务描述")
     ap.add_argument("--no-router", action="store_true", help="跳过 ChatGPT 总调度")
     ap.add_argument("--exec", dest="exec_", action="store_true", help="标记需要执行")
+    ap.add_argument("--web", action="store_true", help="标记需要联网检索（web 维度参与打分）")
     args = ap.parse_args()
     try:
-        ok = asyncio.run(run(args.goal, not args.no_router, args.exec_))
+        ok = asyncio.run(run(args.goal, not args.no_router, args.exec_, args.web))
     finally:
         try:
             asyncio.run(shutdown_browsers())
