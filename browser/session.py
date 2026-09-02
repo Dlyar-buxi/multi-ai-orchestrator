@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -42,13 +43,17 @@ class SessionManager:
         max_chars: int,
         state_path: str = STATE_PATH,
         on_rotate: Optional[Callable[[str, str], None]] = None,
+        quarantine_path: str = "",
     ):
         self.enabled = enabled
         self.max_turns = max_turns
         self.max_chars = max_chars
         self.state_path = state_path
         self.on_rotate = on_rotate
+        self.quarantine_path = quarantine_path or (os.path.join(
+            os.path.dirname(state_path), "quarantined_session_urls.json"))
         self._sessions = self._load()
+        self._quarantine = self._load_quarantine()
 
     # ---------- 持久化 ----------
     def _load(self) -> dict:
@@ -62,6 +67,49 @@ class SessionManager:
         os.makedirs(os.path.dirname(self.state_path), exist_ok=True)
         with open(self.state_path, "w", encoding="utf-8") as f:
             json.dump(self._sessions, f, ensure_ascii=False, indent=2)
+
+    # ---------- 会话深链隔离区（CF 命中后临时拉黑，非永久黑名单）----------
+    # 【2026-09-03 Q3b-① · ChatGPT 建议】原来 claude/chatglm 直接整站关 session_reuse，
+    # 代价是这俩永远没有跨轮上下文。改为"URL 级隔离区"：某个 remembered URL 一旦撞 CF，
+    # 临时拉黑一段时间，期间该 URL 不复用、改走 adapter.url 开新会话；
+    # 隔离到期允许一次重试，再撞就延期，成功则清除。CF 是动态状态，今天 challenge
+    # 不代表明天 challenge，所以不能做成永久黑名单。
+    def _load_quarantine(self) -> dict:
+        try:
+            with open(self.quarantine_path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_quarantine(self):
+        os.makedirs(os.path.dirname(self.quarantine_path), exist_ok=True)
+        with open(self.quarantine_path, "w", encoding="utf-8") as f:
+            json.dump(self._quarantine, f, ensure_ascii=False, indent=2)
+
+    def is_quarantined(self, url: str) -> bool:
+        """该深链是否处于隔离期（撞过 CF 还没到可重试时间）。"""
+        rec = self._quarantine.get(url)
+        if not rec:
+            return False
+        return time.time() < rec.get("cooldown_until", 0)
+
+    def quarantine(self, url: str, reason: str = "CF"):
+        """把撞过 CF 的会话深链拉黑一段时间；连续命中则递增冷却（30min→1h）。"""
+        now = time.time()
+        rec = self._quarantine.get(url, {"failures": 0})
+        rec["failures"] = rec.get("failures", 0) + 1
+        rec["first_seen"] = rec.get("first_seen", now)
+        rec["last_seen"] = now
+        rec["reason"] = reason
+        cool = min(3600, 30 * 60 * rec["failures"])  # 30m, 1h, 封顶 1h
+        rec["cooldown_until"] = now + cool
+        self._quarantine[url] = rec
+        self._save_quarantine()
+
+    def clear_quarantine(self, url: str):
+        if url in self._quarantine:
+            self._quarantine.pop(url, None)
+            self._save_quarantine()
 
     # ---------- 查询 ----------
     def remembered_session(self, adapter: Adapter) -> Optional[str]:
@@ -85,6 +133,10 @@ class SessionManager:
                     self.on_rotate(adapter.name, reason)
                 except Exception:
                     pass
+            return None
+        # 隔离区：撞过 CF 的会话深链在冷却期内不复用，强制走 adapter.url 开新会话。
+        # 这是"URL 级"临时绕开，比整站 session_reuse=false 更优——恢复后跨轮上下文还在。
+        if self.is_quarantined(rec["url"]):
             return None
         return rec["url"]
 
@@ -114,6 +166,8 @@ class SessionManager:
         rec["chars"] = rec.get("chars", 0) + max(0, int(reply_chars))
         self._sessions[adapter.name] = rec
         self._save()
+        # 成功复用/发消息说明该深链当前可用——清掉隔离记录（CF 是动态状态）。
+        self.clear_quarantine(url)
 
     def forget(self):
         self._sessions = {}
