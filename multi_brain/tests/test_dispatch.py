@@ -623,6 +623,111 @@ def t22_exploration_bonus():
     check("低样本脑获得探索加分（samples=0 > samples=999）", a0 > a9)
 
 
+def t23_atomic_write_json():
+    """P1-6：原子写 JSON——写到一半被强杀也不留半截文件（temp+replace）。"""
+    import shutil as _shutil
+    from multi_brain.util import atomic_write_json
+    fd, p = tempfile.mkstemp(suffix=".json")
+    os.close(fd); os.unlink(p)
+    sub = p + ".d"
+    try:
+        atomic_write_json(p, {"a": 1, "b": [1, 2]})
+        check("原子写后内容一致", json.load(open(p, encoding="utf-8")) == {"a": 1, "b": [1, 2]})
+        check("无 .tmp 残留", not os.path.exists(p + ".tmp"))
+        atomic_write_json(p, {"a": 2})
+        check("覆盖写内容更新", json.load(open(p, encoding="utf-8"))["a"] == 2)
+        atomic_write_json(os.path.join(sub, "x.json"), {"ok": True})
+        check("目录不存在自动创建", json.load(open(os.path.join(sub, "x.json"), encoding="utf-8"))["ok"] is True)
+    finally:
+        for f in (p, p + ".tmp"):
+            if os.path.exists(f):
+                os.unlink(f)
+        if os.path.exists(sub):
+            _shutil.rmtree(sub, ignore_errors=True)
+
+
+def t24_failure_reason_classify():
+    """P1-4：把 error 字符串结构化成 FailureReason（cause/is_retryable/is_auth）。"""
+    from multi_brain.result import classify_failure
+    fr = classify_failure("AUTH_EXPIRED", "loginexpired")
+    check("登录过期 → auth_expired + 不可重试 + 凭证类",
+          fr.cause == "auth_expired" and fr.is_retryable is False and fr.is_auth is True)
+    fr = classify_failure("CAPTCHA", "cloudflare turnstile blocked")
+    check("交互级 CF → cf_challenge + 不可重试 + 凭证类",
+          fr.cause == "cf_challenge" and fr.is_retryable is False and fr.is_auth is True)
+    fr = classify_failure("", "请求超时 timeout")
+    check("超时 → timeout + 可重试", fr.cause == "timeout" and fr.is_retryable is True)
+    fr = classify_failure("", "硬护栏拦截：格式化磁盘")
+    check("护栏拒绝 → rejected + 不可重试",
+          fr.cause == "rejected" and fr.is_retryable is False)
+    fr = classify_failure("", "模型返回空")
+    check("未知错误 → model_error + 可重试",
+          fr.cause == "model_error" and fr.is_retryable is True)
+
+
+def t25_run_status_classify():
+    """P0-4 / P1-5：run 终态枚举优先级 BLOCKED > EXECUTED_UNKNOWN > SUCCESS > NEEDS_HUMAN。"""
+    from multi_brain.result import classify_run, RunStatus
+    check("全成功 → SUCCESS", classify_run(True) is RunStatus.SUCCESS)
+    check("全失败 → NEEDS_HUMAN（不再静默 False）",
+          classify_run(False) is RunStatus.NEEDS_HUMAN)
+    check("命中护栏 → BLOCKED 优先", classify_run(True, any_blocked=True) is RunStatus.BLOCKED)
+    check("执行超时 → EXECUTED_UNKNOWN",
+          classify_run(True, any_ambiguous=True) is RunStatus.EXECUTED_UNKNOWN)
+    check("BLOCKED 高于 EXECUTED_UNKNOWN",
+          classify_run(False, any_blocked=True, any_ambiguous=True) is RunStatus.BLOCKED)
+
+
+def t26_workbuddy_ambiguous_timeout():
+    """P0-3：执行超时 → 标记 ambiguous（EXECUTED_UNKNOWN），副作用不确定、不可当干净失败重试。"""
+    import shutil as _shutil
+    from multi_brain.execution.workbuddy import WorkBuddy
+    td = tempfile.mkdtemp()
+    try:
+        wb = WorkBuddy(sandbox=td)
+        res = asyncio.run(wb.run_python(
+            "import time\ntime.sleep(5)\n", filename="slow.py", timeout=1, task_id="T1"))
+        check("超时任务不算成功", res.ok is False)
+        check("超时标记 ambiguous", res.ambiguous is True)
+        check("超时退出码 -1（被杀）", res.exit_code == -1)
+        check("reason 含 EXECUTED_UNKNOWN", "EXECUTED_UNKNOWN" in res.reason)
+    finally:
+        _shutil.rmtree(td, ignore_errors=True)
+
+
+def _read_last_run_status(td: str):
+    """读 runs.jsonl 最后一行，返回 run_status 字段。"""
+    with open(os.path.join(td, "runs.jsonl"), encoding="utf-8") as f:
+        lines = [l for l in f.read().splitlines() if l.strip()]
+    return json.loads(lines[-1]).get("run_status")
+
+
+def t27_run_status_in_log():
+    """P0-4 / P1-5：run 终态真实落 runs.jsonl——全失败=NEEDS_HUMAN，命中护栏=BLOCKED。"""
+    # ① 全失败 → NEEDS_HUMAN
+    a, b = FakeFailBrain("a", HI), FakeFailBrain("b", LO)
+    reg = {"a": a, "b": b}
+    with tempfile.TemporaryDirectory() as td:
+        mbmain.RUNS = os.path.join(td, "runs.jsonl")
+        asyncio.run(mbmain.run("全员失败", use_router=False, registry=reg, quiet=True))
+        check("全失败落盘终态 = needs_human", _read_last_run_status(td) == "needs_human")
+    # ② 路由给 workbuddy 执行危险命令 → 命中硬护栏 → BLOCKED
+    plan = ('{"tasks":[{"id":"T1","goal":"rm -rf /c/Windows/System32",'
+            '"brain_id":"workbuddy","priority":1,"expected_seconds":10,'
+            '"needs_execution":true,"acceptance":""}]}')
+    router = FakeOKBrain("chatgpt", dict(LO, latency_ms=10**9), answer=plan)
+    reg2 = {"chatgpt": router}
+    orig = mbmain.update_capability
+    mbmain.update_capability = lambda *a, **k: None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            mbmain.RUNS = os.path.join(td, "runs.jsonl")
+            asyncio.run(mbmain.run("危险命令", use_router=True, registry=reg2, quiet=True))
+            check("命中护栏落盘终态 = blocked", _read_last_run_status(td) == "blocked")
+    finally:
+        mbmain.update_capability = orig
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -652,6 +757,11 @@ def main():
     t20_redact_logs()
     t21_workbuddy_sandbox()
     t22_exploration_bonus()
+    t23_atomic_write_json()
+    t24_failure_reason_classify()
+    t25_run_status_classify()
+    t26_workbuddy_ambiguous_timeout()
+    t27_run_status_in_log()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 
