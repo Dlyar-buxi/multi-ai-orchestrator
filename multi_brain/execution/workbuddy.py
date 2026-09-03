@@ -62,6 +62,7 @@ class ExecutionResult:
     files: list = field(default_factory=list)
     command: str = ""            # 实际执行的命令（供 telemetry / 审计）
     exit_code: int | None = None
+    ambiguous: bool = False      # 超时/被杀：副作用是否发生不确定（P0-3 EXECUTED_UNKNOWN）
 
 
 class WorkBuddy:
@@ -88,7 +89,8 @@ class WorkBuddy:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            return -1, f"[超时 {timeout}s，已杀]"
+            # 副作用是否发生不确定：标记为 ambiguous，调用方不得把它当"干净失败"重试
+            return -1, f"[超时 {timeout}s，已杀 · EXECUTED_UNKNOWN 副作用不确定]"
         text = out.decode("utf-8", errors="replace")
         if len(text) > MAX_OUTPUT:
             text = text[-MAX_OUTPUT:] + f"\n...[输出截断，仅保留末 {MAX_OUTPUT} 字符]"
@@ -109,10 +111,12 @@ class WorkBuddy:
             f.write(code)
         rc, out = await self._run([PROJECT_PY, path], timeout, ws)
         ms = int((time.time() - t0) * 1000)
+        reason = "" if rc == 0 else (f"超时·EXECUTED_UNKNOWN 副作用不确定" if rc == -1 else f"退出码 {rc}")
         return ExecutionResult(
             Decision.EXECUTE, rc == 0, output=out,
-            reason="" if rc == 0 else f"退出码 {rc}",
+            reason=reason,
             latency_ms=ms, files=[path], command=f"{PROJECT_PY} {path}", exit_code=rc,
+            ambiguous=(rc == -1),
         )
 
     async def run_shell(self, cmd: str, timeout: int = 120, task_id: str = "task") -> ExecutionResult:
@@ -123,8 +127,10 @@ class WorkBuddy:
             return ExecutionResult(dec, False, reason=why, command=cmd)
         rc, out = await self._run(["bash", "-c", cmd], timeout, ws)
         ms = int((time.time() - t0) * 1000)
+        reason = "" if rc == 0 else (f"超时·EXECUTED_UNKNOWN 副作用不确定" if rc == -1 else f"退出码 {rc}")
         return ExecutionResult(
             dec, rc == 0, output=out,
-            reason="" if rc == 0 else f"退出码 {rc}",
+            reason=reason,
             latency_ms=ms, command=cmd, exit_code=rc,
+            ambiguous=(rc == -1),
         )
