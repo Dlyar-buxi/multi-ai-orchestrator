@@ -175,6 +175,27 @@ CF 高危站点用 `session_reuse: false` 关掉深链复用（`Adapter.session_
   （facts/decisions/artifacts/open_questions）启发式 ingest；`main.run` 每轮子任务成功后灌入，
   后续子任务 prompt 注入 `summary()`，取代原来的"链式上下文截断 2000 字符"
 
+## 已验证（2026-09-03 续 · ChatGPT 落地前审计第一批）
+
+> 把「整体资料」发给 ChatGPT 做落地前漏洞审计（归档 `outputs/chatgpt_consults/20260903-0800__ask_20260903_land.md`），
+> 按审计 Top5 + 安全项落地第一批可立即修的项。测试 **72 → 95/95** 全绿。
+
+- ✅ **P0-1 执行端隔离加固（最大安全缺口）**：`execution/workbuddy.py` 重写——
+  ① 每子任务独立 workspace（`sandbox/<task_id>/`）② 子进程只继承**白名单**环境变量
+  （不继承完整 os.environ，防代理/令牌泄露）③ 输出上限 500K 字符 ④ 文件名含 `../` 逃逸被拦
+  （`_within` 目录 containment）⑤ 执行元数据（命令/退出码/耗时/产物）落 `ExecutionResult`
+- ✅ **P1-7 日志凭证红线**：新 `multi_brain/util.py` 的 `redact()` 打码
+  `cookie/session/api_key/token/Bearer/...` 等敏感键值；`log_run` 写盘前对 trace 的
+  error/output/reason/answer_head 与 goal 统一脱敏
+- ✅ **P1-3 全链路追踪 ID**：`run()` 生成 `run_id`，每个脑尝试带 `attempt` 序号，
+  全部写进 trace 与 `runs.jsonl`，"哪一轮哪个脑第几次尝试"可回溯
+- ✅ **P1-1 熔断不可用态冷启动恢复**：`dispatcher.persist_unavailable/restore_unavailable`
+  只持久化 auth/challenge/CF 档（1800s）、不持久化瞬态 3 连败；进程崩溃重启后仍在冷却期内的脑
+  直接 OPEN，避免首轮撞墙（`main.run` 启动恢复 + 关机落盘）
+- ✅ **P2-2 低样本探索加分**：`rule_score` 加 `0.1/√(samples+1)`，防「早期成功→越选越集中」的画像自我强化
+- ✅ **修复 latent bug**：`main.run` 调用 `record_interaction_cf` 却从未 import → 真实交互级 CF 命中会
+  `NameError`；补 import（该分支此前测试未覆盖，已补 t11b/t19/t22）
+
 ## 测试
 
 ```bash
