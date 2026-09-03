@@ -80,10 +80,11 @@
     "reliability": 0.85,
     "cost_score": 0,
     "concurrency": 1,
-    "latency_ms": 15000,
-    "success_rate": 0.9,
-    "samples": 5,
-    "note": "diedai 网页驱动，中文与联网检索较好"
+    "latency_ms": 27024,
+    "success_rate": 0.92,
+    "samples": 6,
+    "note": "diedai 网页驱动，中文与联网检索较好",
+    "quality": 0.84
   },
   "deepseek": {
     "kind": "web",
