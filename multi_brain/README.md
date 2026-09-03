@@ -196,6 +196,22 @@ CF 高危站点用 `session_reuse: false` 关掉深链复用（`Adapter.session_
 - ✅ **修复 latent bug**：`main.run` 调用 `record_interaction_cf` 却从未 import → 真实交互级 CF 命中会
   `NameError`；补 import（该分支此前测试未覆盖，已补 t11b/t19/t22）
 
+## 已验证（2026-09-03 续 · ChatGPT 落地前审计第二批）
+
+> 承接第一批，继续落地审计 punch-list 的 P0/P1 安全与正确性项。测试 **95 → 115/115** 全绿（t23–t27）。
+
+- ✅ **P1-6 JSON 原子写**：新增 `util.atomic_write_json`（temp+fsync+os.replace）；
+  `main.update_capability`（brains.json）与 `dispatcher.persist_unavailable`（circuits.json）统一走它，
+  写到一半被强杀不再留半截 JSON 拖垮下次解析
+- ✅ **P1-4 失败原因结构化**：`result.FailureReason{cause,is_retryable,is_auth}` + `classify_failure()`，
+  把散落的 `error` 字符串（"cloudflare"/"登录过期"/"超时"/"硬护栏"）归一成枚举，供熔断/告警/自愈决策；
+  脑尝试失败时写入 trace 的 `failure_reason` 字段
+- ✅ **P0-4 / P1-5 run 终态枚举**：`result.RunStatus{SUCCESS,BLOCKED,EXECUTED_UNKNOWN,NEEDS_HUMAN,...}` +
+  `classify_run()`，取代裸 bool；`main.run` 把终态写进 `runs.jsonl` 的 `run_status`（全失败→NEEDS_HUMAN、
+  命中硬护栏→BLOCKED、执行超时→EXECUTED_UNKNOWN），不再静默返回空
+- ✅ **P0-3 执行超时 EXECUTED_UNKNOWN**：`ExecutionResult.ambiguous` 标记；`workbuddy` 超时杀进程后
+  不再当"干净失败"去重试副作用，终态归 EXECUTED_UNKNOWN（副作用是否发生不确定）
+
 ## 测试
 
 ```bash
