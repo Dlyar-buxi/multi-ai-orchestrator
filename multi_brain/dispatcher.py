@@ -37,6 +37,10 @@ def rule_score(task: Task, brain: Brain) -> float:
     score += c.get("success_rate", 0.8) * 30  # 近期成功率（EMA，慢性降权）
     score -= c.get("latency_ms", 0) / 1000.0
     score -= c.get("cost_score", 0)
+    samples = c.get("samples", 0)
+    # 轻量探索：低样本脑给一点额外分，防「早期碰巧成功 → 越选越集中」的画像自我强化
+    # （ChatGPT 审计 P2-2）。OPEN/不可用脑已在 pick_brain 被熔断排除，这里只调排序。
+    score += 0.1 / (samples ** 0.5 + 1)
     return score
 
 
@@ -119,6 +123,44 @@ def record_failure(brain_id: str, auth_expired: bool = False):
 def record_interaction_cf(brain_id: str):
     """真实交互级 CF 命中：一次即 OPEN 30min（首页能开但 send 被拦）。"""
     circuit_for(brain_id).interaction_cf_hit()
+
+
+# ---------- 不可用状态冷启动恢复（P1-1，ChatGPT 审计） ----------
+# 只持久化「需人工 / 等风控解除」的不可用记忆（AUTH_EXPIRED / AUTH_CHALLENGE / 交互级 CF，
+# 冷却同档 1800s），不持久化 BUSY / 连败计数等瞬态。进程崩溃重启后，仍在冷却期内的脑
+# 直接 OPEN，避免首轮又撞 CF / 登录过期白烧一轮。
+
+def persist_unavailable(path: str):
+    """把仍在冷却期内的不可用脑落盘（原子写 temp+replace）。"""
+    data = {}
+    for bid, c in _CIRCUITS.items():
+        if c.opened_at is None or c.cooldown_s < 1800:
+            continue
+        data[bid] = {"opened_at": c.opened_at, "cooldown_s": c.cooldown_s,
+                     "reason": "unavailable"}
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def restore_unavailable(path: str):
+    """冷启动：把上次持久化的、仍在冷却期内的不可用脑恢复为 OPEN。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return
+    now = time.time()
+    for bid, d in (data or {}).items():
+        if now < d.get("opened_at", 0) + d.get("cooldown_s", 1800):
+            c = circuit_for(bid)
+            c.opened_at = d["opened_at"]
+            c.cooldown_s = d["cooldown_s"]
 
 
 # 巡检判定为「不可用」的状态 → 熔断冷却秒数。

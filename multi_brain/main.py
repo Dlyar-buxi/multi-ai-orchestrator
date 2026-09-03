@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,11 +26,14 @@ from multi_brain.tasks import Task
 from multi_brain.registry import build_registry, brain_ids_for_router, load_capabilities, DATA
 from multi_brain.dispatcher import (route, pick_brain,
                                     record_success, record_failure,
-                                    load_health_into_circuits)
+                                    record_interaction_cf,
+                                    load_health_into_circuits,
+                                    persist_unavailable, restore_unavailable)
 from multi_brain.execution.workbuddy import WorkBuddy
 from multi_brain.execution.guards import Decision
 from multi_brain.brains.base import BrainState
 from multi_brain.blackboard import Blackboard
+from multi_brain.util import redact
 
 
 def repo_root() -> str:
@@ -40,10 +44,29 @@ from multi_brain.brains.web_brain import shutdown_browsers
 RUNS = os.path.join(DATA, "runs.jsonl")
 
 
+def _sanitize(record: dict) -> dict:
+    """写盘前脱敏：trace 里的 error/output/reason/answer_head 与 goal 可能含凭证/原始响应。"""
+    rec = dict(record)
+    trace = rec.get("trace")
+    if isinstance(trace, list):
+        clean = []
+        for e in trace:
+            if isinstance(e, dict):
+                e = dict(e)
+                for k in ("error", "output", "reason", "answer_head"):
+                    if isinstance(e.get(k), str):
+                        e[k] = redact(e[k])
+            clean.append(e)
+        rec["trace"] = clean
+    if isinstance(rec.get("goal"), str):
+        rec["goal"] = redact(rec["goal"])
+    return rec
+
+
 def log_run(record: dict):
     os.makedirs(DATA, exist_ok=True)
     with open(RUNS, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+        f.write(json.dumps(_sanitize(record), ensure_ascii=False) + "\n")
 
 
 def update_capability(brain_id: str, ok: bool, latency_ms: int,
@@ -95,6 +118,7 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
               needs_web: bool = False,
               registry: dict | None = None, quiet: bool = False):
     trace: list[dict] = []
+    run_id = time.strftime("%Y%m%d-%H%M%S")   # 全链路追踪 ID（P1-3，ChatGPT 审计）
     if registry is None:
         registry = build_registry()
         valid_ids = brain_ids_for_router()
@@ -103,6 +127,8 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
         valid_ids = list(registry.keys()) + ["workbuddy"]
     # 每日巡检联动：AUTH_EXPIRED 的脑直接熔断 OPEN，调度不再白烧它
     load_health_into_circuits(os.path.join(DATA, "runtime", "brain_health.json"))
+    # 冷启动恢复：把上次运行持久化的「不可用记忆」恢复为 OPEN，避免首轮撞墙（P1-1）
+    restore_unavailable(os.path.join(DATA, "runtime", "circuits.json"))
     # 启动自检：把「静态配置 + 运行态会话」合成为最终生效入口并打印来源，
     # 一眼可见"yaml 改了但被运行态深链无声盖掉"这类隐性 bug（2026-09-03 踩过）
     try:
@@ -154,10 +180,12 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
             if code:
                 out(f"[执行] {st.id} 运行大脑给出的代码 …")
                 er = await wb.run_python(code, filename=f"{st.id}.py",
-                                         timeout=min(st.expected_seconds + 60, 300))
+                                         timeout=min(st.expected_seconds + 60, 300),
+                                         task_id=st.id)
             else:
                 out(f"[执行] {st.id} 没有可执行代码，跑目标命令 …")
-                er = await wb.run_shell(st.goal, timeout=min(st.expected_seconds + 60, 300))
+                er = await wb.run_shell(st.goal, timeout=min(st.expected_seconds + 60, 300),
+                                        task_id=st.id)
             passed, missing = acceptance_check(st.acceptance, er.output, *answers)
             out(f"  决策={er.decision.value} 成功={er.ok} {er.reason}")
             if not passed:
@@ -167,7 +195,9 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
             trace.append({"subtask": st.id, "actor": "workbuddy",
                           "decision": er.decision.value, "ok": er.ok,
                           "reason": er.reason, "output": er.output[:500],
-                          "acceptance_passed": passed, "acceptance_missing": missing})
+                          "command": er.command, "exit_code": er.exit_code,
+                          "acceptance_passed": passed, "acceptance_missing": missing,
+                          "run_id": run_id})
             if not (er.ok and passed):
                 all_ok = False
             final = er
@@ -177,15 +207,17 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
         brain = pick_brain(task, registry, prefer=st.brain_id)
         if brain is None:
             out(f"[调度] 没有可用脑，任务 {st.id} 跳过")
-            trace.append({"subtask": st.id, "ok": False, "error": "no_brain"})
+            trace.append({"subtask": st.id, "ok": False, "error": "no_brain", "run_id": run_id})
             all_ok = False
             continue
 
         tried = set()
         result = None
         accepted = False
+        attempt = 0
         while brain is not None and brain.brain_id not in tried:
             tried.add(brain.brain_id)
+            attempt += 1
             # 链式子任务：把前序脑的回答 + 跨脑黑板带给当前脑（审查/续写才有上下文）
             prompt = st.goal
             ctx_parts: list[str] = []
@@ -229,9 +261,10 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
                 else:
                     record_failure(brain.brain_id, auth_expired=auth_exp)
             trace.append({"subtask": st.id, "brain": brain.brain_id, "ok": result.ok,
-                          "latency_ms": result.latency_ms, "error": result.error,
+                          "latency_ms": result.latency_ms, "error": redact(result.error),
                           "accepted": accepted, "acceptance_missing": missing,
-                          "answer_head": result.answer[:200]})
+                          "answer_head": result.answer[:200],
+                          "run_id": run_id, "attempt": attempt})
             if result.ok and accepted:
                 out(f"  ✓ {result.latency_ms}ms，回 {len(result.answer)} 字符，验收通过")
                 break
@@ -246,11 +279,13 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
             final = result
         else:
             out(f"[失败] 子任务 {st.id} 所有候选脑都不可用/不达标")
-            log_run({"goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": False})
+            log_run({"run_id": run_id, "goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": False})
             return False
 
     ok = all_ok and bool(final) and getattr(final, "ok", False)
-    log_run({"goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": ok})
+    # 关机前把「不可用记忆」落盘，供下次冷启动恢复（P1-1，只持久化 auth/challenge/CF 档）
+    persist_unavailable(os.path.join(DATA, "runtime", "circuits.json"))
+    log_run({"run_id": run_id, "goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": ok})
     out(f"\n[完成] 整体 {'成功' if ok else '失败'}，留痕 {RUNS}")
     if answers:
         out("\n----- 大脑最终答案（截断） -----\n" + answers[-1][:800])
