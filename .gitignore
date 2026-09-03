@@ -35,6 +35,10 @@ zhipu_key.txt
 logs/
 *.log
 
+# 独立子项目（自身已是独立 git 仓库，2026-09-03 起 guitar_app 自建 .git，
+# 不应被 diedai 当作未跟踪目录重复 add/submodule 跟踪）
+guitar_app/
+
 # 项目会话（需求/各轮产出，属本地隐私）
 projects/
 
