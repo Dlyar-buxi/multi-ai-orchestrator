@@ -526,6 +526,103 @@ def t18_blackboard_injected_into_prompt():
           len(probe.prompts) >= 2 and "前序子任务" in probe.prompts[1])
 
 
+def t19_circuit_persistence():
+    """P1-1：不可用记忆冷启动恢复——只持久化 auth/challenge/CF 档（1800s），不持久化瞬态 3 连败。"""
+    import json as _json
+    import os as _os
+    from multi_brain.dispatcher import (persist_unavailable, restore_unavailable, _CIRCUITS)
+    _CIRCUITS.clear()
+    # 交互级 CF → 冷却 1800，应被持久化
+    record_interaction_cf("persist_cf")
+    # 普通 3 连败 → 冷却 300，属瞬态，不应持久化
+    for _ in range(3):
+        record_failure("persist_3fail")
+    fd, path = tempfile.mkstemp(suffix=".json")
+    _os.close(fd); _os.unlink(path)
+    try:
+        persist_unavailable(path)
+        data = _json.load(open(path))
+        check("交互级 CF 被持久化", "persist_cf" in data)
+        check("普通 3 连败不持久化（瞬态）", "persist_3fail" not in data)
+        # 冷启动恢复
+        _CIRCUITS.clear()
+        restore_unavailable(path)
+        check("恢复后 CF 脑处于 OPEN（不再首轮撞墙）", not circuit_for("persist_cf").available())
+        check("恢复后 3 连败脑不被误恢复（未持久化）", circuit_for("persist_3fail").available())
+        # 冷却已过的旧记录不应恢复
+        _CIRCUITS.clear()
+        old = {"persist_old": {"opened_at": 1.0, "cooldown_s": 1800}}
+        with open(path, "w", encoding="utf-8") as f:
+            _json.dump(old, f)
+        restore_unavailable(path)
+        check("冷却已过的旧记录不恢复", circuit_for("persist_old").available())
+    finally:
+        if _os.path.exists(path):
+            _os.unlink(path)
+        _CIRCUITS.clear()
+
+
+def t20_redact_logs():
+    """P1-7：日志红线——敏感键值对 / Bearer token 必须打码，且不误伤普通文本。"""
+    from multi_brain.util import redact
+    raw = ('Cookie: sessionid=abc123def456; Authorization: Bearer sk-1234567890xyz; '
+           'api_key="secretvalue"; 普通文本保留')
+    out = redact(raw)
+    # Cookie: 会整体罩住其后的 sessionid=...（粗粒度打码，仍是有效脱敏）；
+    # 关键安全属性是「原始 secret 值绝不出现在输出里」
+    check("sessionid 原始值不泄露", "abc123def456" not in out)
+    check("Cookie 段被脱敏", "Cookie=<redacted>" in out)
+    check("Bearer token 被打码", "Bearer <redacted>" in out)
+    check("api_key 值被打码", 'api_key=<redacted>' in out)
+    check("普通文本不误伤", "普通文本保留" in out)
+    check("原始 token 不泄露", "sk-1234567890xyz" not in out and "secretvalue" not in out)
+    check("非字符串原样返回", redact(None) is None and redact("") == "")
+
+
+def t21_workbuddy_sandbox():
+    """P0-1：执行端隔离——每任务独立 workspace + 文件名逃逸拦截 + 安全环境变量 + 元数据。"""
+    import shutil
+    from multi_brain.execution.workbuddy import WorkBuddy, _safe_env, _within
+    td = tempfile.mkdtemp()
+    try:
+        wb = WorkBuddy(sandbox=td)
+        ws_a = wb.workspace("T1")
+        ws_b = wb.workspace("T2")
+        check("每任务独立 workspace 目录", ws_a != ws_b and os.path.isdir(ws_a) and os.path.isdir(ws_b))
+        # 文件名 ../ 逃逸被拦（根本不执行）
+        res = asyncio.run(wb.run_python("print(1)", filename="../escape.py", task_id="T1"))
+        check("文件名 ../ 逃逸被拦截（不执行）", res.decision is Decision.BLOCK and not res.ok)
+        # 真实执行：落到独立 workspace 且输出可回收
+        res = asyncio.run(wb.run_python("print('hello-wb')", task_id="T1"))
+        check("真实 python 执行成功", res.ok, res.reason)
+        check("产物落在独立 workspace", bool(res.files) and res.files[0].startswith(ws_a))
+        check("输出可回收", "hello-wb" in res.output)
+        check("执行元数据带命令/退出码", bool(res.command) and res.exit_code == 0)
+        # 安全环境只白名单，不继承完整 os.environ（避免泄漏代理/令牌）
+        env = _safe_env()
+        check("子进程只继承白名单环境变量", set(env.keys()) <= set(os.environ.keys())
+              and "HTTP_PROXY" not in env)
+        # 防护目录逃逸判定
+        check("_within 防 ../ 逃逸", not _within(os.path.join(td, "..", "x"), td))
+        check("_within 同目录子路径放行", _within(os.path.join(td, "sub", "x"), td))
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def t22_exploration_bonus():
+    """P2-2：rule_score 给低样本脑探索加分，防止「早期成功 → 越选越集中」的画像自我强化。"""
+    # 能力完全相同、仅样本数不同的两个脑：高样本排序仍优先（探索分只微调，不颠覆）
+    hi = FakeOKBrain("hi_s", dict(HI, samples=200))
+    lo = FakeOKBrain("lo_s", dict(LO, samples=1))
+    check("高能力高样本脑仍优先于低能力",
+          rule_score(Task(goal="x", requires_code=True), hi)
+          > rule_score(Task(goal="x", requires_code=True), lo))
+    # 同能力下：samples=0 比 samples=999 多得探索分
+    a0 = rule_score(Task(goal="x", requires_code=True), FakeOKBrain("a0", dict(HI, samples=0)))
+    a9 = rule_score(Task(goal="x", requires_code=True), FakeOKBrain("a9", dict(HI, samples=999)))
+    check("低样本脑获得探索加分（samples=0 > samples=999）", a0 > a9)
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -551,6 +648,10 @@ def main():
     t16_session_url_quarantine()
     t17_blackboard_basic()
     t18_blackboard_injected_into_prompt()
+    t19_circuit_persistence()
+    t20_redact_logs()
+    t21_workbuddy_sandbox()
+    t22_exploration_bonus()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 
