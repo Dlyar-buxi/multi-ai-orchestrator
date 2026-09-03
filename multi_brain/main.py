@@ -114,6 +114,61 @@ def extract_python(text: str) -> str | None:
     return m.group(1) if m else None
 
 
+# 写代码类意图关键词：命中其一即视为"需要生成代码再跑"，而非把 goal 当命令直接 shell。
+_WRITE_CODE_HINTS = (
+    "写", "实现", "编写", "创建", "生成", "函数", "脚本", "代码",
+    "def ", "class ", "function", "compute", "calculate",
+)
+_SHELL_CMD_HINTS = ("python ", "bash ", "run ", "cd ", "pip ", "npm ", "node ", "git ")
+
+
+def _wants_code_generated(goal: str) -> bool:
+    """判断一个 workbuddy 子任务的 goal 是要"写代码再跑"还是"直接跑命令"。
+
+    保守策略：goal 以可执行命令开头（python/bash/run/cd/pip/...）→ 直接命令（False）；
+    否则若含写代码关键词 → 需要先生成代码（True）；都不确定时默认 False（保持旧 shell 行为），
+    避免把本就该直接跑的 goal 误改成"生成代码"。
+    """
+    g = (goal or "").strip()
+    low = g.lower()
+    if any(g.startswith(h) or low.startswith(h) for h in _SHELL_CMD_HINTS):
+        return False
+    return any(h in g for h in _WRITE_CODE_HINTS)
+
+
+async def _generate_code(goal: str, registry: dict, st, out) -> str | None:
+    """让 coding 能力最强的可用脑按 goal 生成 Python，返回抽取出的代码或 None。
+
+    只用 coding × success_rate 排序（SubTask 没有 requires_code/requires_reasoning 等
+    Task 专属字段，不能调 rule_score）。熔断 OPEN 的脑跳过。失败静默返回 None 落到 shell 兜底。
+    """
+    try:
+        from multi_brain.dispatcher import circuit_available
+        best = None
+        best_score = -1.0
+        for b in registry.values():
+            if b.brain_id == "workbuddy" or not b.available or not circuit_available(b.brain_id):
+                continue
+            coding = b.capability.get("coding") or 0.0
+            if coding < 0.5:
+                continue
+            sr = b.capability.get("success_rate", 0.8)
+            score = coding * 0.8 + sr * 0.2
+            if score > best_score:
+                best_score, best = score, b
+        if best is None:
+            return None
+        out(f"  → 用 {best.brain_id} 生成代码 …")
+        prompt = (f"请只输出可直接运行的 Python 代码（用 ```python 代码块包裹，不要额外解释），"
+                  f"满足下面需求，并在代码里 print 关键结果以便验收：\n{goal}")
+        r = await best.ask(prompt, timeout=min(getattr(st, "expected_seconds", 60) + 120, 300))
+        if not r.ok:
+            return None
+        return extract_python(r.answer)
+    except Exception:
+        return None
+
+
 async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
               needs_web: bool = False,
               registry: dict | None = None, quiet: bool = False):
@@ -174,11 +229,17 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
     for st in plan.tasks:
         # workbuddy 子任务：执行之前脑给出的代码（从最新回答往回找）
         if st.brain_id == "workbuddy" or st.needs_execution:
+            # 若该子任务要求"写代码并运行"（而非"直接跑某条命令"），但前面没有脑给出过代码，
+            # 则先让一个 coding 脑按 st.goal 生成 Python，再执行——避免把自然语言当 shell 命令跑（127）。
+            wants_code = _wants_code_generated(st.goal)
             code = None
             for ans in reversed(answers):
                 code = extract_python(ans)
                 if code:
                     break
+            if not code and wants_code:
+                out(f"[调度] {st.id} 要求写代码但尚无脑给出代码，先让 coding 脑生成 …")
+                code = await _generate_code(st.goal, registry, st, out)
             if code:
                 out(f"[执行] {st.id} 运行大脑给出的代码 …")
                 er = await wb.run_python(code, filename=f"{st.id}.py",

@@ -728,6 +728,26 @@ def t27_run_status_in_log():
         mbmain.update_capability = orig
 
 
+def t28_wants_code_generated():
+    """写代码类 exec 子任务的意图判定：prose→生成代码；命令开头→直接 shell。"""
+    from multi_brain.main import _wants_code_generated
+    # 写代码类：prose 描述，含写/实现/函数 等
+    check("『写函数』判定为需生成代码",
+          _wants_code_generated("写一个函数求偶数平方和") is True)
+    check("『实现排序算法』判定为需生成代码",
+          _wants_code_generated("用 Python 实现快速排序，print 结果") is True)
+    # 直接命令：以 python/bash/cd/pip 等开头 → 直接 shell，不先生成代码
+    check("『python xxx.py』判定为直接命令",
+          _wants_code_generated("python task.py --input data.csv") is False)
+    check("『cd /tmp && pip install』判定为直接命令",
+          _wants_code_generated("cd /tmp && pip install requests") is False)
+    check("『rm -rf 危险目录』判定为直接命令（走护栏）",
+          _wants_code_generated("rm -rf /c/Windows/System32") is False)
+    # 不确定的 prose：不含写代码关键词 → 保守 False（保持旧 shell 行为）
+    check("『帮我算个东西』不确定 → 保守 False",
+          _wants_code_generated("帮我算个东西") is False)
+
+
 def main():
     offline = "--offline" in sys.argv
     print("multi_brain 测试集")
@@ -762,6 +782,7 @@ def main():
     t25_run_status_classify()
     t26_workbuddy_ambiguous_timeout()
     t27_run_status_in_log()
+    t28_wants_code_generated()
     print(f"\n{PASS} 过 / {FAIL} 挂")
     sys.exit(0 if FAIL == 0 else 1)
 
