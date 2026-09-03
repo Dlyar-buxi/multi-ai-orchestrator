@@ -139,11 +139,8 @@ def persist_unavailable(path: str):
         data[bid] = {"opened_at": c.opened_at, "cooldown_s": c.cooldown_s,
                      "reason": "unavailable"}
     try:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, path)
+        from .util import atomic_write_json
+        atomic_write_json(path, data, indent=0)
     except Exception:
         pass
 
