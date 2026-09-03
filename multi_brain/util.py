@@ -1,11 +1,16 @@
-"""统一工具：日志红线脱敏（P1-7，ChatGPT 审计）。
+"""统一工具：日志红线脱敏（P1-7）+ 原子写（P1-6，ChatGPT 审计）。
 
 外部脑原始回复 / 异常里可能夹带 cookie、authorization、api key、token、cf_clearance 等敏感串。
 所有写进 runs.jsonl / 打印的 error / answer 都必须先过 `redact()`，避免凭证泄露到日志。
 规则：匹配「键=值」形态，值长度 ≥4 即打码；键名命中敏感词表。
+
+原子写（P1-6）：所有 JSON 状态文件（brains/profile/circuits/blackboard/trace）统一走
+`atomic_write_json`，避免「写到一半进程被强杀」留下半截 JSON 导致下次解析崩溃。
 """
 from __future__ import annotations
 
+import json
+import os
 import re
 
 # 敏感键名（不区分大小写）。cf_clearance 单独列出——它本质是绕过 CF 的凭证。
@@ -48,3 +53,19 @@ def redact_dict(d: dict, *keys: str) -> dict:
         if k in out and isinstance(out[k], str):
             out[k] = redact(out[k])
     return out
+
+
+def atomic_write_json(path: str, obj, indent: int = 2):
+    """原子写 JSON：先写临时文件再 os.replace，避免半截文件（P1-6）。
+
+    写到一半进程被强杀时，原文件保持完好（temp 是新文件，replace 是原子操作）。
+    目录不存在自动创建；任何异常向上抛（调用方决定是否静默）。
+    """
+    dir_ = os.path.dirname(path) or "."
+    os.makedirs(dir_, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=indent)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
