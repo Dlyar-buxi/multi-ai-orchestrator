@@ -33,7 +33,8 @@ from multi_brain.execution.workbuddy import WorkBuddy
 from multi_brain.execution.guards import Decision
 from multi_brain.brains.base import BrainState
 from multi_brain.blackboard import Blackboard
-from multi_brain.util import redact
+from multi_brain.result import classify_run, classify_failure, RunStatus
+from multi_brain.util import redact, atomic_write_json
 
 
 def repo_root() -> str:
@@ -86,8 +87,7 @@ def update_capability(brain_id: str, ok: bool, latency_ms: int,
     c["latency_ms"] = int(c.get("latency_ms", 1000) * (1 - alpha) + latency_ms * alpha)
     if quality is not None:
         c["quality"] = round(c.get("quality", 0.8) * (1 - alpha) + quality * alpha, 4)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(caps, f, ensure_ascii=False, indent=2)
+    atomic_write_json(path, caps)   # P1-6 原子写，避免半截 JSON
 
 
 # 验收标准里『引号包裹的字面值』视为必须出现在答案/输出里的关键结果，
@@ -168,6 +168,8 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
     bb = Blackboard()            # 跨脑结构化共享上下文（Q4 · ChatGPT MVP）
     final = None
     all_ok = True
+    any_blocked = False       # 命中硬护栏（危险命令被拒）→ run 终态 BLOCKED
+    any_ambiguous = False     # 执行超时/被杀 → run 终态 EXECUTED_UNKNOWN（P0-3）
 
     for st in plan.tasks:
         # workbuddy 子任务：执行之前脑给出的代码（从最新回答往回找）
@@ -192,10 +194,16 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
                 out(f"  ✗ 机检验收未过，输出缺少: {missing}")
             if er.output:
                 out("  输出:", er.output[:400].replace("\n", "\n       "))
+            if er.decision is Decision.BLOCK:
+                any_blocked = True
+            if er.ambiguous:
+                any_ambiguous = True
+                out(f"  ⚠️ 执行超时，副作用是否发生不确定 → 标记 EXECUTED_UNKNOWN，不再重试")
             trace.append({"subtask": st.id, "actor": "workbuddy",
                           "decision": er.decision.value, "ok": er.ok,
                           "reason": er.reason, "output": er.output[:500],
                           "command": er.command, "exit_code": er.exit_code,
+                          "ambiguous": er.ambiguous,
                           "acceptance_passed": passed, "acceptance_missing": missing,
                           "run_id": run_id})
             if not (er.ok and passed):
@@ -264,7 +272,10 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
                           "latency_ms": result.latency_ms, "error": redact(result.error),
                           "accepted": accepted, "acceptance_missing": missing,
                           "answer_head": result.answer[:200],
-                          "run_id": run_id, "attempt": attempt})
+                          "run_id": run_id, "attempt": attempt,
+                          "failure_reason": (classify_failure(
+                              getattr(brain.state, "name", ""), result.error).to_dict()
+                              if not (result.ok and accepted) else None)})
             if result.ok and accepted:
                 out(f"  ✓ {result.latency_ms}ms，回 {len(result.answer)} 字符，验收通过")
                 break
@@ -279,13 +290,18 @@ async def run(goal: str, use_router: bool = True, needs_execution: bool = False,
             final = result
         else:
             out(f"[失败] 子任务 {st.id} 所有候选脑都不可用/不达标")
-            log_run({"run_id": run_id, "goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": False})
+            log_run({"run_id": run_id, "goal": goal, "plan_source": plan.source,
+                     "trace": trace, "final_ok": False,
+                     "run_status": classify_run(False, any_blocked, any_ambiguous).value})
             return False
 
     ok = all_ok and bool(final) and getattr(final, "ok", False)
     # 关机前把「不可用记忆」落盘，供下次冷启动恢复（P1-1，只持久化 auth/challenge/CF 档）
     persist_unavailable(os.path.join(DATA, "runtime", "circuits.json"))
-    log_run({"run_id": run_id, "goal": goal, "plan_source": plan.source, "trace": trace, "final_ok": ok})
+    status = classify_run(ok, any_blocked, any_ambiguous)
+    log_run({"run_id": run_id, "goal": goal, "plan_source": plan.source,
+             "trace": trace, "final_ok": ok, "run_status": status.value})
+    out(f"\n[完成] 整体 {'成功' if ok else '失败'} · 终态={status.value}")
     out(f"\n[完成] 整体 {'成功' if ok else '失败'}，留痕 {RUNS}")
     if answers:
         out("\n----- 大脑最终答案（截断） -----\n" + answers[-1][:800])
