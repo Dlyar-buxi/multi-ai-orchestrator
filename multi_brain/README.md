@@ -3,6 +3,24 @@
 > 架构来自 2026-09-02 ChatGPT 总调度咨询（`outputs/chatgpt_consults/20260902-0731__ask_workbuddy_cc_deploy.md`）：
 > **不做 8 脑自由竞争，做「ChatGPT 总调度 + 能力注册表 + WorkBuddy 执行 + 少量专家节点」。**
 
+## ⚠️ 最高层不变量（2026-09-03 ChatGPT 裁决，不得违反）
+
+> **No User Goal, No Production Run.**
+>
+> 生产驱动输入**只能来自老板（用户）的真实目标**。职责铁律：
+> - 老板 = 决定「做什么」
+> - ChatGPT = 理解/澄清/拆解/调度「怎么做」
+> - 各脑 = 完成子任务
+> - WorkBuddy = 执行**已被老板批准**的具体动作（**绝不自行创造生产目标，绝不替老板选项目**）
+>
+> 没有老板确认的目标时，系统处于 `WAITING_FOR_GOAL`，只允许 **NON_PRODUCTION** 活动：
+> health check / brain 巡检 / 能力画像 EMA 收敛 / doctor / 测试既有代码 / 修复已明确批准的基础设施 issue。
+> **WorkBuddy 不得以「演示/自造任务」替代真实需求、假装在推进项目。**
+
+下文「快速开始」里的 `python -m multi_brain.main ...` 一律是 **NON_PRODUCTION** 的 pipeline 验证示例
+（可证明技术闭环能跑，**不计入任何真实项目进度 / 业务成功率 / 生产 artifact**）。
+
+
 ## 角色
 
 ```
