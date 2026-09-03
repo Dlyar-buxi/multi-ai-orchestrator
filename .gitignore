@@ -10,7 +10,10 @@ chrome_debug_profile/
 
 # 登录凭证 / cookie 导出文件（Claude sessionKey 等）
 claude_cookies.json
+claude_cookies.json.bak*
+*_cookies*.json
 *cookies*.json
+*cookies*.json.bak*
 *cookies*.sqlite
 *.session
 
