@@ -7,6 +7,10 @@ ff_profile_normal/
 ff_profile_private_test/
 browser_profile/
 chrome_debug_profile/
+# 2026-12-29 修正：实际在用的目录名是 profiles/，旧规则没覆盖到，
+# 导致 git status 里裸露 551 个未跟踪文件（cookie 库只被 *.sqlite 侥幸盖住，
+# .bin/.lz4/cache2 等仍会漏）。补目录级规则兜底。
+profiles/
 
 # 登录凭证 / cookie 导出文件（Claude sessionKey 等）
 claude_cookies.json

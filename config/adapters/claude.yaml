@@ -1,5 +1,10 @@
 name: claude
 group: private
+# 2026-09-06 用户纠正正确姿势（重要，别禁用也别硬跑）：
+#   **claude 必须先人工用 Firefox 打开一次、手动过掉 CF 验证，再跑脚本才通。**
+#   顺序：① 手动开持久化 profile 的 Firefox 进 claude.ai ② 人工点掉验证
+#        ③ 验证通过后 cf_clearance 落进 profile ④ 再跑 ask_one/ask_all 脚本。
+#   直接跑脚本（未预热）会撞 CF → revive 重启 → TargetClosedError，白烧 1-3 分钟。
 # 2026-09-03 用户指示：/new 是应用内路由，Cloudflare 严格 bot 防护会弹 Turnstile，
 # 且本机 IP 被 CF 判定为机器人、人工永远过不了。改走根首页 /（与 health_check 一致），
 # 首页不要求 cf_clearance，凭会话 cookie 直接进，不触发验证。
